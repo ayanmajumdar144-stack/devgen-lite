@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Usage questions & troubleshooting
+    url: https://github.com/ayanmajumdar144-stack/devgen-lite#troubleshooting--faq
+    about: Check prerequisites, ADB setup, friction log paths, and common questions before opening an issue.
+  - name: Security policy (read before reporting vulnerabilities)
+    url: https://github.com/ayanmajumdar144-stack/devgen-lite/blob/main/SECURITY.md
+    about: Do not post security vulnerabilities or secrets in public issues.

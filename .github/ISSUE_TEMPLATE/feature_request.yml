@@ -1,0 +1,37 @@
+name: Feature request
+description: Suggest a focused improvement aligned with DevGen Lite's stateless hardware-bridge boundary.
+title: '[Feature]: '
+labels: ['enhancement']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        DevGen Lite follows a **pure complementarity** boundary: it provides raw Android observations and requested gesture dispatch, not UX verdicts, HTML/report exporters, GUI dashboards, session cleanup tools, or general shell wrappers.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What real workflow gap or friction does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Describe the minimal API, tool parameter, or documentation change you envision.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any existing tool parameters or client-side workflows you tried.
+  - type: checkboxes
+    id: scope_check
+    attributes:
+      label: Scope alignment
+      options:
+        - label: This keeps DevGen Lite stateless (no persistent topology cache or operational modes).
+          required: true
+        - label: This does not add heuristic UX verdicts, report exporters, GUIs, or a general shell wrapper.
+          required: true

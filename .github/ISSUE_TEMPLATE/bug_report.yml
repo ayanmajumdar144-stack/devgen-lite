@@ -1,0 +1,57 @@
+name: Bug report
+description: Report reproducible unexpected behavior or a defect in DevGen Lite.
+title: '[Bug]: '
+labels: ['bug']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **Do not** paste API keys, tokens, passwords, private app data, or real device serials.
+        For security vulnerabilities, see [SECURITY.md](../../SECURITY.md) instead of filing a public issue.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the observed behavior vs. expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Tool name, sanitized arguments, and sequence of calls.
+      placeholder: |
+        1. Call `devgen_lite_inspect_screen` with `{ "targetPackage": "com.example.app" }`
+        2. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Node.js version, OS, and MCP client (if applicable).
+      placeholder: 'Node 22.x, Windows 11 / macOS / Linux, <MCP client>'
+    validations:
+      required: true
+  - type: dropdown
+    id: transport
+    attributes:
+      label: ADB transport / device setup
+      options:
+        - Not applicable (protocol-only / unit test)
+        - USB ADB (physical device)
+        - Wireless ADB (physical device)
+        - Android Emulator
+    validations:
+      required: true
+  - type: input
+    id: android_version
+    attributes:
+      label: Android version (if device-related)
+      placeholder: 'e.g. Android 14 (leave blank if N/A)'
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or tool output
+      description: Remove device serials, private text inputs, and personal data before pasting.
+      render: text

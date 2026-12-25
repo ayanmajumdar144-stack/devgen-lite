@@ -1,16 +1,68 @@
-# DevGen Lite — Local MCP Architecture
+# DevGen Lite — Architecture & Technical Design
 
 ## Responsibility boundary
 
-DevGen Lite supplies Android observations and requested gesture dispatch through a local stdio MCP server. Antigravity interprets evidence, manages scope/approvals and performs separately authorized implementation. DevGen Lite does not enforce external editor permissions or certify application success.
+DevGen Lite supplies live Android observations and requested gesture dispatch through a local stdio MCP server. The connected AI client interprets evidence, manages scope/approvals, and performs separately authorized implementation. DevGen Lite does not enforce external editor permissions or certify application success.
 
-No HTML/report exporters, general shell wrappers, session cleanup tools or heuristic safety interlocks belong in this architecture. Source inspection during discovery, audit and execution is read-only. Reference source stays read-only during cloning.
+No HTML/report exporters, general shell wrappers, session cleanup tools, or heuristic safety interlocks belong in this architecture. Source inspection during discovery, audit, and execution is read-only. Reference source stays read-only during cloning.
 
 ## Runtime structure
 
-`src/mcp/server.ts` registers tools, schemas and runtime guidance; `src/mcp/handlers/` delegates operations. Device, touch, and vision engines provide live ADB observations, gesture dispatch, optical captures, and kinetic motion profiling as a pure stateless hardware bridge. `src/types/operational-contract.ts` defines task authority, independent roles/visibility, and evidence boundaries.
+The runtime `tools/list` catalogue is authoritative: **7 tools**. `devgen_lite_hardware_instrument` is an MCP prompt, not a tool. See [README.md](README.md) for the operation catalogue rather than maintaining a duplicate parameter table.
 
-The runtime `tools/list` catalogue is authoritative: 7 tools. `devgen_lite_hardware_instrument` is an MCP prompt, not a tool. See README for the operation groups rather than maintaining a second detailed catalogue.
+| Path | Responsibility |
+| --- | --- |
+| `src/mcp/index.ts` | CLI entrypoint with direct-execution guard and stdio server bootstrap. |
+| `src/mcp/server.ts` | `DevGenLiteMcpServer`: registers the 7 tools and 1 prompt, validates argument keys against `TOOL_ALLOWED_PROPERTIES`, owns per-device FIFO queues, settled-freshness window, crash/drift post-action observation, and graceful stdin/signal shutdown. |
+| `src/mcp/handlers/handler-context.ts` | Shared `ServerContext` contract, settle description helpers, drift/crash alert formatting, and contact outcome collection. |
+| `src/mcp/handlers/touch-handlers.ts` | Delegates `devgen_lite_dispatch_gesture` actions to `TouchEngine` and `ClipboardHelper`. |
+| `src/mcp/handlers/vision-handlers.ts` | Delegates `devgen_lite_capture_screen`, `devgen_lite_inspect_screen`, and `devgen_lite_wait_for_change`. |
+| `src/mcp/handlers/inspection-evidence.ts` | Builds structured `outputSchema` payload and readable markdown for `devgen_lite_inspect_screen`. |
+| `src/mcp/handlers/motion-handlers.ts` | Delegates `devgen_lite_capture_motion_reel` and `devgen_lite_extract_motion_physics`. |
+| `src/mcp/handlers/telemetry-handlers.ts` | Delegates `devgen_lite_get_app_telemetry` to `TelemetryService` and `LaunchSpeedometer`. |
+| `src/mcp/friction-logger.ts` | Non-fatal local JSONL journal (`ERROR`, `LATENCY_SPIKE`, `APP_CRASH`) with bounded retention (1,000 lines checked above 256 KB), argument allowlisting, and request-string redaction. |
+| `src/device/adb-bridge.ts` | ADB command execution (`execFile`/`spawn`), device discovery, resolution/refresh-rate probes, keyboard state, focused-app resolution, hierarchy reads, and shell input validation (`assertSafePackageName`, `assertSafeComponentName`). |
+| `src/device/crash-radar.ts` | `SubconsciousAnomalyRadar`: logcat crash/ANR inspection scoped to the active package. |
+| `src/device/telemetry-service.ts` | `dumpsys` RAM/CPU/gfxinfo frame and jank parsing; reports unmeasured metrics with explicit reasons instead of `0`. |
+| `src/benchmark/launch-speedometer.ts` | Cold/warm launch latency measurement via `am start -W` (clamped 1–3 iterations; force-stops the target package). |
+| `src/touch/touch-engine.ts` | Physical gesture execution, target resolution, settling baseline reuse, text entry, and keyboard dismissal. |
+| `src/touch/ui-node-finder.ts` | Accessibility XML parsing, Unicode-normalized selector matching, clickable/input/scroll-container summaries, and keyboard occlusion data. |
+| `src/touch/gesture-math.ts` | Bezier curve trajectories, fling duration calibration, and pinch geometry. |
+| `src/touch/input-sanitizer.ts` | POSIX single-quote escaping (`%s` space handling) and ASCII vs non-ASCII routing. |
+| `src/touch/dex-deployer.ts` | Thread-safe, device-cached deployment of base64 DEX payloads with exact byte-size `ls -l` verification. |
+| `src/touch/*-helper.ts` | Embedded DEX helpers: `clipboard-helper.ts` (`DevGenClip`), `inspect-helper.ts` (`DevGenInspect`), `pinch-helper.ts` (`DevGenPinch`). |
+| `src/vision/screen-capture.ts` | `screencap` capture, aspect-preserving downscaling (1440 px default long-edge cap), cropping, and deduplication. |
+| `src/vision/png-codec.ts` | Safe single-pass PNG decode helper (`pngjs`). |
+| `src/vision/motion-tracker.ts` | 3-frame temporal motion reel capture, layout-shift sampling, and unlabeled clickable icon metadata. |
+| `src/vision/motion-physics-engine.ts` | Framebuffer-diff sampling (250–1500 ms) and preset curve/spring pacing classification. |
+| `src/types/operational-contract.ts` | Shared `CLONING_EVIDENCE_BOUNDARIES` and `OPERATIONAL_GUIDANCE` constants. |
+
+## MCP request & execution flow
+
+```mermaid
+sequenceDiagram
+  participant C as MCP Client
+  participant S as DevGenLiteMcpServer
+  participant Q as Device FIFO Queue
+  participant H as Tool Handler
+  participant A as AdbBridge / DEX
+  participant D as Android Device
+  participant L as FrictionLogger
+
+  C->>S: tools/call (name, arguments)
+  S->>S: Resolve canonical tool & validate allowed keys
+  S->>Q: Enqueue by resolved serial (parallel across serials)
+  Q->>H: Invoke handler
+  H->>A: Execute validated ADB / app_process command
+  A->>D: shell / exec-out / am / dumpsys
+  D-->>A: XML / PNG / stdout / exit status
+  A-->>H: Parsed result
+  H->>A: Optional settle watch + drift/crash probe
+  H-->>Q: Tool content + structuredContent
+  Q-->>S: Return result (release queue slot)
+  S->>L: Append redacted record on error, crash, or latency spike
+  S-->>C: JSON-RPC tool response
+```
 
 ## Task and authority contracts
 
@@ -18,26 +70,47 @@ DevGen Lite operates as a pure stateless hardware bridge without artificial oper
 
 White-box/black-box visibility is independent of reference/target role and grants neither interaction nor editing authority. These are agent contracts, not global tool allowlists.
 
-## Evidence and execution
+## Android ADB & DEX helper integration
 
-Structural responses consume text tokens and device-read latency; hierarchy coverage is incomplete. Use full-screen capture for holistic appearance and three-frame motion reels for temporal samples, not continuous video or smoothness certification. Gesture dispatch has no heuristic keyboard interlock; inspect available geometry and request dismissal separately.
+- **ADB transport:** `AdbBridge` spawns `adb` (or `ADB_PATH`) via `child_process.execFile`/`spawn` without passing raw tool arguments through an unescaped local shell. Package names and `package/activity` components are strictly validated (`assertSafePackageName`, `assertSafeComponentName`) before interpolation into remote `adb shell` strings.
+- **Text input routing:** Pure ASCII text uses POSIX single-quoted `adb shell input text` with spaces encoded as `%s` (`escapeLineForAdb`). Non-ASCII input (code units > 127) routes to `ClipboardHelper` (`DevGenClip`).
+- **On-device DEX helpers:** All three helpers are single-class `devgen.*` DEX payloads deployed once per device to `/data/local/tmp/` via `DexDeployer`:
+  - `devgen.DevGenClip` (`src/touch/clipboard-helper.ts`, 2,948 B) — `IClipboard.setPrimaryClip` via `ServiceManager`.
+  - `devgen.DevGenInspect` (`src/touch/inspect-helper.ts`, 5,832 B) — in-memory `UiAutomation` / `AccessibilityNodeInfo` XML streaming (uses `VMRuntime.setHiddenApiExemptions`).
+  - `devgen.DevGenPinch` (`src/touch/pinch-helper.ts`, 4,268 B) — synchronized dual-pointer `MotionEvent` injection via `IInputManager`.
+- **Deployment safety:** `DexDeployer` serializes concurrent deploys per device serial and marks a device deployed only after `ls -l` reports the exact byte length of the decoded payload; truncated or failed deployments are retried on the next call.
+- **Source transparency limitation:** The original `.java` source files (`DevGenClip.java`, `DevGenInspect.java`, `DevGenPinch.java`) are **not** currently present in this repository or its Git history. Consequently, independent source-level audits and reproducible builds of those three binaries are not currently possible from the repository alone. The project owner has confirmed ownership and MIT redistribution rights. Long-term best practice is to add the original `.java` sources under an `android-helpers/` directory with a pinned Gradle/D8/javac build script and SHA-256 verification check in CI.
 
-Live hierarchy inspection observes element bounds and text without density conversion. Motion profiles classify pixel-change pacing against presets, not original animation parameters or verified physical displacement. Missing data and `NOMINAL` are not compliance evidence.
+## Evidence, error handling & security boundaries
 
-Missing/ambiguous targets fail explicitly. Declared text/screen checks verify only those observations; absent indicators and modal-absence-only checks remain unverified. Execution is not transactional; partial effects can remain on failure.
+- **Evidence limits:** Structural responses consume text tokens and device-read latency; hierarchy coverage is incomplete. Use full-screen capture for holistic appearance and three-frame motion reels for temporal samples, not continuous video or smoothness certification. Gesture dispatch has no heuristic keyboard interlock; inspect available geometry and request dismissal separately.
+- **Bounded measurements:** Live hierarchy inspection observes element bounds and text without density conversion. Motion profiles classify pixel-change pacing against presets, not original animation parameters or verified physical displacement. Missing data and `NOMINAL` are not compliance evidence.
+- **Explicit failures & non-transactional execution:** Missing/ambiguous targets fail explicitly. Declared text/screen checks verify only those observations; absent indicators and modal-absence-only checks remain unverified. Execution is not transactional; partial effects can remain on failure.
+- **Error redaction & local logging:** On tool errors, `FrictionLogger.sanitizeArgs` retains only reviewed numeric and boolean parameters, and `FrictionLogger.sanitizeError` redacts request strings along with their JSON-escaped, Base64, and `%s`/single-quote-escaped forms before returning errors or writing `.devgen/logs/friction.jsonl`. Logging failures are swallowed so diagnostics never break MCP callers.
+- **Shutdown hygiene:** Closing stdin or receiving `SIGINT`/`SIGTERM` exits the Node process without touching the connected Android device.
+- **Trust boundary:** Anyone who can invoke the MCP server over stdio gains the ability to read the active Android screen and dispatch shell-UID (2000) contacts/input on attached authorized devices. DevGen Lite does not provide remote network listeners or multi-user authentication.
 
 ## Discovery and persistence
 
-DevGen Lite operates as a pure stateless bridge. Traversal stack and attempted labels remain call-local: automatic frontier resume is not supported. New exploration sessions start fresh without persistent disk caching.
+DevGen Lite operates as a pure stateless bridge. Traversal stack and attempted labels remain call-local: automatic frontier resume is not supported. New exploration sessions start fresh without persistent disk caching. An in-memory `settledFreshnessMap` caches only recent consistent settled reads briefly per device serial to avoid redundant hierarchy dumps during immediate action chaining.
 
 ## Comparison & Verification
 
 Evidence comparison evaluates live observations without a parity grade. Explicit IDs choose evidence, not equivalent screen states. Invalid live evidence is reported when observed.
 
-`evidenceBoundary` exposes motion and observation limits. Correspondence, build freshness and visual/behavioral parity remain unverified. Numeric deltas imply neither defects nor acceptance thresholds. Package metadata supports invalidation, not per-capture build provenance.
+`evidenceBoundary` exposes motion and observation limits. Correspondence, build freshness, and visual/behavioral parity remain unverified. Numeric deltas imply neither defects nor acceptance thresholds. Package metadata supports invalidation, not per-capture build provenance.
 
-## Quality gates
+## Build, quality gates & test architecture
 
-`npm run check` runs architecture checks, TypeScript validation, ESLint, build and the device-independent suites (execution contracts, visual integrity, MCP protocol). `npm run test:all` runs the same suites without the type, lint and build steps. These are bounded checks, not proof of every runtime property.
+| Stage | Command / Script | Scope |
+| --- | --- | --- |
+| Architecture gate | `npm run check:arch` (`scripts/check-architecture.mjs`, `scripts/test-architecture.mjs`) | AST verification of 7-tool catalogue, prohibited module/tool checks, `args` static access & schema parity, doc invariants, and mutation-fixture tests (43 tests). |
+| Type checking | `tsc --noEmit` | Strict ES2022/NodeNext checks (`noUnusedLocals`, `noUnusedParameters`, `noImplicitReturns`, `noFallthroughCasesInSwitch`). |
+| Lint | `eslint src` | Type-aware `typescript-eslint` rules including `no-explicit-any`, `no-floating-promises`, `await-thenable`, and `no-misused-promises`. |
+| Build | `npm run build` | Cleans `dist/` (`scripts/clean-dist.mjs`) and compiles TypeScript with declarations. |
+| Unit suites | `test:context`, `test:visual`, `test:protocol:unit` | Device-independent `node:test` suites run via `tsx` covering operational contracts, execution semantics, visual/motion integrity, redaction, FIFO queuing, and `DexDeployer` size checks. |
+| Protocol smoke | `npm run test-mcp -- --protocol-only` | Launches compiled `dist/mcp/index.js` over stdio and checks MCP handshake + exact 7-tool catalogue without device calls. |
 
-Live-device behavior, timing/fidelity, security, package installation and client compatibility require separate evidence. Passing checks is not release certification. See `AGENTS.md` for approval and collaboration rules.
+`npm run check` runs the full pipeline above (excluding protocol-only launch). `npm run test:all` runs `check:arch`, `test:context`, `test:visual`, and `test:protocol`. GitHub Actions (`.github/workflows/ci.yml`) runs `npm ci`, `npm audit --omit=dev --audit-level=high`, `npm run check`, and `npm run test-mcp -- --protocol-only` on Node.js `22.x` and `24.x`.
+
+Live-device behavior, timing/fidelity, security, package installation, and client compatibility require separate evidence. Passing checks is not release certification. See [AGENTS.md](AGENTS.md) for approval and collaboration rules.

@@ -30,7 +30,8 @@
     "test:protocol:unit": "tsx --test src/testing/test-mcp-safety.ts",
     "test:architecture": "node --test scripts/test-architecture.mjs",
     "test:all": "npm run check:arch && npm run test:context && npm run test:visual && npm run test:protocol",
-    "check:arch": "node scripts/check-architecture.mjs && npm run test:architecture"
+    "check:arch": "node scripts/check-architecture.mjs && npm run test:architecture",
+    "check:privacy": "node scripts/check-privacy.mjs"
   },
   "keywords": [
     "mcp",
