@@ -89,7 +89,17 @@ export async function handleMotionTool(
         (p) => `  • ${p.timestampMs}ms: Progress ${(p.progress * 100).toFixed(1)}% (Changed pixels: ${p.pixelDeviation === undefined ? 'unavailable' : `${p.pixelDeviation}%`})`
       );
 
-      const confidenceSummary = `Confidence: ${(profile.confidence * 100).toFixed(0)}% derived from ${profile.sampledFrames} sampled frames over a ${profile.sampleWindowMs}ms sampling window`;
+      const frameLabel = `${profile.sampledFrames} sampled frame${profile.sampledFrames === 1 ? '' : 's'}`;
+      const temporal = profile.temporalEvidence;
+      const requestedMs = temporal?.requestedSampleWindowMs ?? profile.sampleWindowMs;
+      const appliedMs = temporal?.appliedSampleWindowMs ?? profile.sampleWindowMs;
+      const elapsedMs = temporal?.observedSamplingDurationMs;
+      const windowDetail = elapsedMs !== undefined
+        ? `requested ${requestedMs}ms, applied ${appliedMs}ms, actual elapsed ${elapsedMs}ms`
+        : `requested ${requestedMs}ms, applied ${appliedMs}ms`;
+      const confidenceSummary = profile.sampledFrames < 2
+        ? `Confidence: 0% (insufficient temporal evidence: ${frameLabel}; ${windowDetail})`
+        : `Confidence: ${(profile.confidence * 100).toFixed(0)}% derived from ${frameLabel} (${windowDetail})`;
 
       const payload = {
         profile,

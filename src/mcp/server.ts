@@ -241,7 +241,7 @@ export class DevGenLiteMcpServer implements ServerContext {
                 action: {
                   type: 'string',
                   enum: ['tap', 'press_and_hold', 'swipe', 'scroll', 'scroll_up', 'scroll_down', 'scroll_left', 'scroll_right', 'fling', 'pinch', 'text', 'key', 'dismiss_keyboard'],
-                  description: 'Action type to dispatch: tap, press_and_hold, swipe, scroll, scroll_up/down/left/right, fling (requires direction or velocity: fast), pinch, text, key, or dismiss_keyboard (default: "tap" if target/coordinates provided, "text" if text provided without coords, or "swipe" if direction provided).',
+                  description: 'Action type to dispatch: tap, press_and_hold, swipe, scroll, scroll_up/down/left/right, fling (requires direction or velocity: fast), pinch, text, key, or dismiss_keyboard (default: "tap" if target/coordinates provided, "text" if text provided without coords, or "swipe" if direction provided). For scroll_* actions, the direction specifies finger swipe movement (not viewport scroll direction): scroll_down drags finger downward (moves content down to reveal items above/toward the top); scroll_up drags finger upward (moves content up to reveal items below/toward the bottom); scroll_left drags finger left (reveals content on the right); scroll_right drags finger right (reveals content on the left). "scroll" defaults to direction "down".',
                 },
                 x: { type: 'number', description: 'Target X coordinate (normalized 0.0-1.0 or absolute pixels).' },
                 y: { type: 'number', description: 'Target Y coordinate (normalized 0.0-1.0 or absolute pixels).' },
@@ -262,7 +262,7 @@ export class DevGenLiteMcpServer implements ServerContext {
                 endY: { type: 'number', description: 'Ending Y coordinate for swipe (alias for y2).' },
                 toX: { type: 'number', description: 'Ending X coordinate for swipe (alias for x2 or endX).' },
                 toY: { type: 'number', description: 'Ending Y coordinate for swipe (alias for y2 or endY).' },
-                direction: { type: 'string', enum: ['up', 'down', 'left', 'right', 'in', 'out'], description: 'Cardinal direction for swipe or in/out for pinch.' },
+                direction: { type: 'string', enum: ['up', 'down', 'left', 'right', 'in', 'out'], description: 'Cardinal finger-movement direction for swipe/fling/scroll (not viewport scroll direction: "down" swipes finger down to reveal content above; "up" swipes finger up to reveal content below; "left" reveals content to the right; "right" reveals content to the left), or "in"/"out" for pinch.' },
                 velocity: { type: 'string', enum: ['normal', 'fast'], description: 'Swipe velocity decay: "normal" for smooth pan/scroll, "fast" for high-speed fling (default: normal).' },
                 curved: { type: 'boolean', description: 'Execute swipe as a natural curved Bezier trajectory (default: false).' },
                 arcFactor: { type: 'number', description: 'Ergonomic arc curvature deflection factor (-0.5 to 0.5, default: 0.15 for natural thumb arc).' },

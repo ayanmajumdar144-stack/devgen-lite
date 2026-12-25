@@ -500,6 +500,8 @@ export class MotionPhysicsEngine {
     sampledFrames: number,
     finalPixelDiffPercent: number
   ): MotionPhysicsReading {
+    const frameLabel = `${sampledFrames} sampled frame${sampledFrames === 1 ? '' : 's'}`;
+    const insufficientNote = sampledFrames < 2 ? 'insufficient temporal evidence from ' : '';
     return {
       curveType: 'INSTANT',
       durationMs: totalDurationMs,
@@ -514,9 +516,9 @@ export class MotionPhysicsEngine {
       overshootPercent: 0,
       samplePoints,
       summary:
-        `Frame difference remained at ${finalPixelDiffPercent.toFixed(2)}% across the ` +
-        `${totalDurationMs}ms sampling window, so no interpolation curve was measurable from ` +
-        `${sampledFrames} sampled frames.`,
+        `Frame difference remained at ${finalPixelDiffPercent.toFixed(2)}% across ` +
+        `${totalDurationMs}ms elapsed, so no interpolation curve was measurable from ` +
+        `${insufficientNote}${frameLabel}.`,
     };
   }
 
@@ -562,7 +564,8 @@ export class MotionPhysicsEngine {
    * every curve type is read on this one scale rather than each branch inventing its own.
    */
   private static deriveConfidence(sampledFrames: number, evidenceMargin: number): number {
-    if (sampledFrames <= 0) return 0.0;
+    // Fewer than two intermediate frames cannot establish pacing, stability, or curve shape.
+    if (sampledFrames < 2) return 0.0;
     const samplingScore = Math.min(1, Math.max(0, sampledFrames - 1) / 3);
     const marginScore = Math.min(1, Math.max(0, evidenceMargin));
     return Number((0.45 * samplingScore + 0.55 * marginScore).toFixed(2));
