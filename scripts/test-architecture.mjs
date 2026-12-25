@@ -215,4 +215,8 @@ test('dispatch_gesture inputSchema declares all supported action enums and touch
   for (const act of ['tap', 'press_and_hold', 'swipe', 'scroll', 'scroll_up', 'scroll_down', 'scroll_left', 'scroll_right', 'fling', 'pinch', 'text', 'key', 'dismiss_keyboard']) {
     assert.ok(enums.includes(act), `Missing action enum in devgen_lite_dispatch_gesture: ${act}`);
   }
+  assert.match(dispatchBlock, /finger swipe movement \(not viewport scroll direction\)/i);
+  assert.match(dispatchBlock, /scroll_down drags finger downward/i);
+  assert.match(dispatchBlock, /scroll_up drags finger upward/i);
+  assert.match(dispatchBlock, /Cardinal finger-movement direction for swipe\/fling\/scroll/i);
 });

@@ -604,10 +604,80 @@ for (const scenario of ['inconsistent', 'unsettled', 'consistent'] as const) {
 test('motion handler retains returned measurements when screen provenance is absent', async () => {
   const { text, profile } = await motionHandlerFixture();
   assert.ok(text.includes(profile.summary));
-  assert.match(text, /Confidence: 0%/);
-  assert.match(text, /1 sampled frames over a 250ms sampling window/);
+  assert.match(text, /Confidence: 0% \(insufficient temporal evidence: 1 sampled frame; requested 250ms, applied 250ms\)/);
   for (const timestamp of [0, 50, 100]) assert.ok(text.includes(`${timestamp}ms:`));
   assert.equal(profile.samplePoints[1].pixelDeviation, 25);
   assert.equal(profile.samplePoints[2].pixelDeviation, undefined);
+});
+
+test('motion engine reports zero confidence and insufficient evidence when only one static frame is sampled', async () => {
+  const baseline = frameBuffer();
+  const profile = await profileMotionFrames([baseline, baseline, baseline]);
+  assert.equal(profile.sampledFrames, 1);
+  assert.equal(profile.curveType, 'INSTANT');
+  assert.equal(profile.confidence, 0);
+  assert.match(profile.summary, /insufficient temporal evidence from 1 sampled frame\./);
+  assert.match(profile.summary, /elapsed/);
+});
+
+test('motion handler distinguishes requested, applied, and actual elapsed durations across 0, 1, and 3 frames', async () => {
+  const cases = [
+    { sampledFrames: 0, confidence: 0, expected: /Confidence: 0% \(insufficient temporal evidence: 0 sampled frames; requested 400ms, applied 400ms, actual elapsed 1573ms\)/ },
+    { sampledFrames: 1, confidence: 0.55, expected: /Confidence: 0% \(insufficient temporal evidence: 1 sampled frame; requested 400ms, applied 400ms, actual elapsed 1573ms\)/ },
+    { sampledFrames: 3, confidence: 0.85, expected: /Confidence: 85% derived from 3 sampled frames \(requested 400ms, applied 400ms, actual elapsed 1573ms\)/ },
+  ] as const;
+
+  for (const c of cases) {
+    const profile: MotionPhysicsProfile = {
+      curveType: 'INSTANT',
+      durationMs: 1573,
+      confidence: c.confidence,
+      sampledFrames: c.sampledFrames,
+      sampleWindowMs: 400,
+      overshootPercent: 0,
+      summary: 'Synthetic profile',
+      samplePoints: [{ timestampMs: 0, progress: 0, pixelDeviation: 0 }],
+      temporalEvidence: {
+        clock: 'HOST_WALL_CLOCK_MS',
+        originAt: 0,
+        requestedSampleWindowMs: 400,
+        appliedSampleWindowMs: 400,
+        samplingStartedOffsetMs: 0,
+        observedSamplingDurationMs: 1573,
+        action: 'none',
+        captures: [],
+        pixelDifferences: [],
+        progressNormalization: 'OBSERVED_PEAK',
+        classification: 'NO_CHANGE_SAMPLED',
+        settledState: 'NOT_VERIFIED',
+        limitations: [],
+      },
+    };
+    const ctx = {
+      motionPhysicsEngine: { extractMotionPhysics: async () => profile },
+      bridge: { resolveActiveSerial: async () => 'duration-fixture' },
+    } as unknown as ServerContext;
+    const result = await handleMotionTool(ctx, 'devgen_lite_extract_motion_physics', { action: 'none', sampleWindowMs: 400 });
+    assert.ok(result);
+    const text = result.content.find(item => item.type === 'text')?.text ?? '';
+    assert.match(text, c.expected);
+  }
+});
+
+test('motion engine assigns positive confidence when multiple intermediate frames provide evidence', async () => {
+  const baseline = frameBuffer();
+  const bridge = { resolveActiveSerial: async () => 'multi-frame-fixture' } as unknown as AdbBridge;
+  const captureService = new ScreenCaptureService(bridge);
+  captureService.captureFrame = async () => ({
+    buffer: baseline, base64: '', width: 100, height: 100, scale: 1,
+    orientation: 'portrait', aspectRatio: 1, byteLength: baseline.length,
+    latencyMs: 25, timestamp: Date.now(),
+  });
+  const profile = await new MotionPhysicsEngine(bridge, captureService).extractMotionPhysics({
+    action: 'none', sampleWindowMs: 250,
+  });
+  assert.ok(profile.sampledFrames >= 2, `Expected multiple intermediate frames, got ${profile.sampledFrames}`);
+  assert.ok(profile.confidence > 0, `Expected positive confidence with ${profile.sampledFrames} frames, got ${profile.confidence}`);
+  assert.doesNotMatch(profile.summary, /insufficient temporal evidence/);
 });
 
