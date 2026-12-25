@@ -2057,3 +2057,135 @@ test('Phase 1 privacy: centralized redaction protects password and editable fiel
   }
 });
 
+test('Nested child label redaction: findContainedLabel skips editable, password, and focused input children', async (t) => {
+  const EDIT_SECRET = 'NESTED_EDIT_SENTINEL_701428';
+  const PW_TEXT_SECRET = 'NESTED_PW_TEXT_SENTINEL_812539';
+  const PW_DESC_SECRET = 'NESTED_PW_DESC_SENTINEL_923640';
+  const EDIT_DESC_SECRET = 'NESTED_EDIT_DESC_SENTINEL_634751';
+  const PKG = 'com.example.nested';
+
+  const xml = [
+    '<hierarchy>',
+    `<node package="${PKG}" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]">`,
+    // 1. Clickable parent containing a filled EditText (small height triggers smallTargetWarnings if leaked)
+    `<node package="${PKG}" class="android.view.ViewGroup" clickable="true" bounds="[0,10][600,70]">`,
+    `<node package="${PKG}" class="android.widget.EditText" resource-id="${PKG}:id/nested_edit" text="${EDIT_SECRET}..." content-desc="${EDIT_DESC_SECRET}" bounds="[10,15][500,65]"/>`,
+    `</node>`,
+    // 2. Clickable parent containing a password="true" node with non-empty text
+    `<node package="${PKG}" class="android.view.ViewGroup" clickable="true" bounds="[0,90][600,150]">`,
+    `<node package="${PKG}" class="android.widget.EditText" password="true" resource-id="${PKG}:id/nested_pw" text="${PW_TEXT_SECRET}" bounds="[10,95][500,145]"/>`,
+    `</node>`,
+    // 3. Clickable parent containing a password="true" node with sensitive content-desc only
+    `<node package="${PKG}" class="android.view.ViewGroup" clickable="true" bounds="[0,170][600,230]">`,
+    `<node package="${PKG}" class="android.view.View" password="true" content-desc="${PW_DESC_SECRET}" bounds="[10,175][500,225]"/>`,
+    `</node>`,
+    // 4. Clickable parent containing a normal static TextView (must remain visible)
+    `<node package="${PKG}" class="android.view.ViewGroup" clickable="true" bounds="[0,250][600,350]">`,
+    `<node package="${PKG}" class="android.widget.TextView" text="Continue" bounds="[10,260][300,340]"/>`,
+    `</node>`,
+    // 5. Nested clickable + editable child alongside a safe static label
+    `<node package="${PKG}" class="android.view.ViewGroup" clickable="true" bounds="[0,370][600,490]">`,
+    `<node package="${PKG}" class="android.view.ViewGroup" clickable="true" bounds="[10,380][590,480]">`,
+    `<node package="${PKG}" class="android.widget.EditText" text="${EDIT_SECRET}" bounds="[20,390][400,430]"/>`,
+    `<node package="${PKG}" class="android.widget.TextView" text="Filter Label" bounds="[20,440][400,475]"/>`,
+    `</node>`,
+    `</node>`,
+    // 6. Clickable parent with useful resourceId suffix preserved
+    `<node package="${PKG}" class="android.view.ViewGroup" clickable="true" resource-id="${PKG}:id/card_row" bounds="[0,510][600,610]">`,
+    `<node package="${PKG}" class="android.widget.EditText" text="${EDIT_SECRET}" bounds="[10,520][400,590]"/>`,
+    `</node>`,
+    '</node></hierarchy>',
+  ].join('');
+
+  const assertNoNestedSecrets = (text: string, label: string, includeEditDesc = true) => {
+    const forbidden = includeEditDesc
+      ? [EDIT_SECRET, PW_TEXT_SECRET, PW_DESC_SECRET, EDIT_DESC_SECRET]
+      : [EDIT_SECRET, PW_TEXT_SECRET, PW_DESC_SECRET];
+    for (const s of forbidden) {
+      assert.ok(!text.includes(s), `${label} must not contain ${s}`);
+    }
+  };
+
+  // Compact inspection check: findContainedLabel must never leak ANY sensitive child text or desc into parent labels
+  const compact = UiNodeFinder.getCompactInspection(xml, PKG);
+  assertNoNestedSecrets(JSON.stringify(compact.clickables), 'compact.clickables');
+  assertNoNestedSecrets(JSON.stringify(compact.texts), 'compact.texts');
+  assertNoNestedSecrets(JSON.stringify(compact.truncatedTexts), 'compact.truncatedTexts');
+  assertNoNestedSecrets(JSON.stringify(compact.smallTargetWarnings), 'compact.smallTargetWarnings');
+  assertNoNestedSecrets(JSON.stringify(compact.tightSpacingAlerts), 'compact.tightSpacingAlerts');
+  // inputs[] must never leak EditText text, password text, or password content-desc
+  assertNoNestedSecrets(JSON.stringify(compact.inputs), 'compact.inputs', false);
+  assert.ok(compact.clickables.some((c) => c.label === 'Continue'));
+  assert.ok(compact.clickables.some((c) => c.label === 'Filter Label'));
+  assert.ok(compact.clickables.some((c) => c.resourceIdSuffix === 'card_row'));
+  assert.ok(compact.inputs.some((i) => i.resourceIdSuffix === 'nested_edit'));
+  assert.ok(compact.inputs.some((i) => i.resourceIdSuffix === 'nested_pw' && i.password === true));
+
+  // Element selection by safe static label and coordinates remains intact
+  const selected = UiNodeFinder.resolveTapTarget(xml, { packageName: PKG }, 'Continue');
+  assert.ok(selected);
+  assert.deepEqual(selected.center, { x: 155, y: 300 });
+
+  // MCP inspect_screen + wait_for_change + element-not-found error + friction.jsonl
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-nested-privacy-'));
+  FrictionLogger.setBaseDir(root);
+  const server = new Server({ name: 'nested-privacy-test', version: '1.0.0' }, { capabilities: { tools: {}, prompts: {} } });
+  const client = new Client({ name: 'nested-privacy-client', version: '1.0.0' });
+  t.after(async () => {
+    await client.close();
+    await server.close();
+    FrictionLogger.setBaseDir(path.resolve('.devgen', 'logs'));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const bridge = {
+    resolveActiveSerial: async () => 'nested-serial',
+    invalidateHierarchyCache: () => {},
+    getResolution: async () => ({ width: 1080, height: 1920 }),
+    getKeyboardState: async () => ({ isKeyboardOpen: false, keyboardHeight: 0, occludedY: 1920 }),
+    executeShell: async () => '',
+    dumpUiHierarchy: async () => `<hierarchy><node package="${PKG}" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]"/></hierarchy>`,
+    waitForScreenSettled: async () => ({
+      settledXml: xml,
+      settleLatencyMs: 12,
+      transitionOccurred: true,
+      settled: true,
+      settleEvidence: 'CONSECUTIVE_DUMPS_AGREED' as const,
+    }),
+    readScreenContext: async () => ({
+      xml,
+      treePackage: PKG,
+      foregroundPackage: PKG,
+      foregroundActivity: 'NestedActivity',
+      consistent: true,
+      settled: true,
+      settleLatencyMs: 10,
+      settleEvidence: 'CONSECUTIVE_DUMPS_AGREED' as const,
+      hierarchyCapturedAt: Date.now(),
+    }),
+    getFocusedApp: async () => ({ packageName: PKG, activityName: 'NestedActivity' }),
+  } as unknown as AdbBridge;
+  const application = Object.create(DevGenLiteMcpServer.prototype) as { registerHandlers(): void };
+  Object.assign(application, { server, bridge, touchEngine: new TouchEngine(bridge) });
+  application.registerHandlers();
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+
+  const insp = await client.callTool({ name: 'devgen_lite_inspect_screen', arguments: { targetPackage: PKG, fresh: true } });
+  const inspJson = JSON.stringify(insp);
+  assertNoNestedSecrets(inspJson, 'devgen_lite_inspect_screen', false);
+  const inspData = (insp.structuredContent as { measurements: { hierarchyDerived: { data: { inspection: { clickables: unknown[] } } } } }).measurements.hierarchyDerived.data.inspection;
+  assertNoNestedSecrets(JSON.stringify(inspData.clickables), 'devgen_lite_inspect_screen clickables');
+  assert.ok(inspJson.includes('Continue'));
+  assert.ok(inspJson.includes('Filter Label'));
+  assert.ok(inspJson.includes('card_row'));
+
+  const wait = await client.callTool({ name: 'devgen_lite_wait_for_change', arguments: { maxWaitMs: 200 } });
+  assertNoNestedSecrets(JSON.stringify(wait), 'devgen_lite_wait_for_change');
+
+  const notFound = await client.callTool({ name: 'devgen_lite_dispatch_gesture', arguments: { action: 'tap', targetLabel: 'MissingTarget', targetPackage: PKG } });
+  assert.equal(notFound.isError, true);
+  assertNoNestedSecrets(JSON.stringify(notFound), 'element-not-found error', false);
+  assertNoNestedSecrets(fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8'), 'friction.jsonl', false);
+});
+

@@ -127,11 +127,12 @@ function getSafeNodeLabel(node: UiNodeMatch): { label: string; explicitLabel: st
   return { label: explicitLabel || resIdSuffix || '', explicitLabel, resIdSuffix };
 }
 
-/** Finds explicit text or content-description from child nodes nested inside a container's bounds. */
+/** Finds safe explicit text or content-description from non-sensitive child nodes nested inside a container's bounds. */
 function findContainedLabel(container: UiNodeMatch, nodes: UiNodeMatch[]): string | undefined {
   const b = container.bounds;
   for (const other of nodes) {
     if (other === container) continue;
+    if (isSensitiveTextNode(other)) continue;
     const ob = other.bounds;
     if (ob.left >= b.left && ob.right <= b.right && ob.top >= b.top && ob.bottom <= b.bottom) {
       const explicit = (other.text || other.desc || '').trim();
