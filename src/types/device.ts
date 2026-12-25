@@ -3,6 +3,8 @@ export interface HierarchySnapshot {
   serial: string;
   xml: string;
   timestamp: number;
+  /** True when editable/focused input text attributes in `xml` have been replaced with redaction markers. */
+  redacted?: boolean;
 }
 
 export interface DeviceResolution {

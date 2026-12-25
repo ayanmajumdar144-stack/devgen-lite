@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import * as crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -15,6 +16,8 @@ import { assertTestRequestAllowed, OBSERVATION_TOOLS } from './mcp-test-policy.j
 import { INTERACTION_SMOKE_REQUESTS, OBSERVATION_SMOKE_REQUESTS } from './mcp-smoke-plan.js';
 import { FrictionLogger } from '../mcp/friction-logger.js';
 import { TouchEngine } from '../touch/touch-engine.js';
+import { ClipboardHelper } from '../touch/clipboard-helper.js';
+import { InspectHelper } from '../touch/inspect-helper.js';
 import { DexDeployer } from '../touch/dex-deployer.js';
 import { SubconsciousAnomalyRadar } from '../device/crash-radar.js';
 import type { ServerContext } from '../mcp/handlers/handler-context.js';
@@ -765,13 +768,15 @@ for (const dismissKeyboard of [false, true]) {
       resolveTargetPackage: () => 'com.example.input',
       readInteractionSource: async () => ({ xml: 'before-input' }),
       invalidateSettledFreshness: () => {},
-      observeContactOutcome: async (_serial: string, options: { baselineXml?: string; initialSnapshot?: { serial: string; xml: string; timestamp: number } }) => {
+      observeContactOutcome: async (_serial: string, options: { baselineXml?: string; initialSnapshot?: { serial: string; xml: string; timestamp: number; redacted?: boolean } }) => {
         observations++;
         assert.equal(options.baselineXml, 'before-input');
         if (dismissKeyboard) {
           assert.equal(options.initialSnapshot, undefined);
         } else {
-          assert.equal(options.initialSnapshot?.xml, xml);
+          assert.equal(options.initialSnapshot?.redacted, true);
+          assert.match(options.initialSnapshot?.xml ?? '', /text="\[REDACTED\]"/);
+          assert.doesNotMatch(options.initialSnapshot?.xml ?? '', /hello/);
           assert.equal(options.initialSnapshot?.serial, 'snapshot-device');
           assert.ok(Date.now() - options.initialSnapshot!.timestamp < 750);
         }
@@ -821,8 +826,8 @@ for (const scenario of ['helper-success', 'helper-no-marker', 'helper-error'] as
       invalidateHierarchyCache: () => {},
       executeShell: async (_serial: string, command: string) => {
         commands.push(command);
-        if (command.includes('ls -l')) {
-          return '-rw-r--r-- 1 root root 4268 2026-01-01 00:00 devgen-lite-pinch.dex';
+        if (command.startsWith('sha256sum ')) {
+          return 'ecef011d7a31be8c27326b043163b0ab1707eb93cea9b5e34c3710a8f9650a3a  /data/local/tmp/devgen-lite-pinch.dex';
         }
         if (command.includes('app_process')) {
           if (scenario === 'helper-error') throw new Error('Helper unavailable');
@@ -1254,36 +1259,1028 @@ test('serializeForDevice enforces FIFO concurrency per serial and runs distinct 
   assert.equal(server.getDeviceQueues().get('device-fault'), undefined, 'Idle device queues must be cleaned up from memory');
 });
 
-test('DexDeployer enforces exact size verification and rejects truncated deployments', async () => {
-  const payload = Buffer.from('test-dex-payload-content', 'utf8').toString('base64');
-  const expectedSize = Buffer.from(payload, 'base64').length;
-  const deployer = new DexDeployer({ remotePath: '/data/local/tmp/test.dex', base64: payload });
+test('DexDeployer enforces SHA-256 verification, chmod 444, strict size fallback, path validation, and cache isolation', async () => {
+  const rawContent = 'test-dex-payload-content';
+  const payload = Buffer.from(rawContent, 'utf8').toString('base64');
+  const expectedSize = Buffer.from(rawContent, 'utf8').length;
+  const expectedSha256 = crypto.createHash('sha256').update(rawContent, 'utf8').digest('hex');
+  const remotePath = '/data/local/tmp/test.dex';
 
-  // 1. Rejects deployment when size is truncated / mismatched
-  const truncatedBridge = {
-    executeShell: async (_serial: string, cmd: string) => {
-      if (cmd.includes('ls -l')) {
-        return '-rw-r--r-- 1 root root 10 2026-01-01 00:00 test.dex';
+  // 1. Invalid deployment paths rejected before any shell command
+  for (const bad of ['/tmp/evil.dex', '/data/local/tmp/a;id.dex', '/data/local/tmp/../x.dex', '/data/local/tmp/test.jar']) {
+    assert.throws(() => new DexDeployer({ remotePath: bad, base64: payload }), /Invalid DEX deployment path/);
+  }
+
+  // 2. Correct SHA-256 match (case-insensitive uppercase hex) with read-only chmod 444 deployment
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payload });
+    const cmds: string[] = [];
+    let deployed = false;
+    const bridge = {
+      executeShell: async (_serial: string, cmd: string) => {
+        cmds.push(cmd);
+        if (cmd.startsWith('sha256sum ')) {
+          return deployed ? `${expectedSha256.toUpperCase()}  ${remotePath}` : '';
+        }
+        if (cmd.startsWith('command -v sha256sum')) return '/system/bin/sha256sum';
+        if (cmd.startsWith('rm -f ') && cmd.includes('base64 -d')) {
+          deployed = true;
+          return '';
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+    await deployer.ensureDeployed(bridge, 'device-sha-ok');
+    assert.equal(deployer.getVerificationMode('device-sha-ok'), 'sha256');
+    assert.equal(deployer.getVerificationMode('device-other'), undefined, 'per-device isolation');
+    const writeCmd = cmds.find((c) => c.includes('base64 -d'));
+    assert.ok(writeCmd?.startsWith(`rm -f ${remotePath} && `), 'must unlink existing read-only file first');
+    assert.ok(writeCmd?.endsWith(`chmod 444 ${remotePath}`), 'must deploy with read-only chmod 444');
+
+    // Cached second call does not hit device again
+    const beforeCached = cmds.length;
+    await deployer.ensureDeployed(bridge, 'device-sha-ok');
+    assert.equal(cmds.length, beforeCached);
+  }
+
+  // 3. Equal-size corrupted DEX fails SHA-256 check, triggers redeploy, and cleans up on persistent mismatch (no base64 in error)
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payload });
+    const badHash = '0'.repeat(64);
+    const cmds: string[] = [];
+    const bridge = {
+      executeShell: async (_serial: string, cmd: string) => {
+        cmds.push(cmd);
+        if (cmd.startsWith('sha256sum ')) return `${badHash}  ${remotePath}`;
+        return '';
+      },
+    } as unknown as AdbBridge;
+    await assert.rejects(
+      deployer.ensureDeployed(bridge, 'device-corrupt'),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        return /sha256_mismatch/.test(msg) && !msg.includes(payload) && !msg.includes('device-corrupt');
       }
-      return '';
-    },
-  } as unknown as AdbBridge;
+    );
+    assert.equal(deployer.getVerificationMode('device-corrupt'), undefined, 'failed deploy must not cache');
+    assert.ok(cmds.some((c) => c === `rm -f ${remotePath}`), 'failed post-verify must remove corrupt file');
+  }
 
-  await assert.rejects(
-    deployer.ensureDeployed(truncatedBridge, 'device-truncated'),
-    /DEX deployment size verification failed/
+  // 4. Malformed sha256sum output rejected when sha256sum tool exists (does not silently fall back)
+  for (const badOut of [
+    `${expectedSha256}  /data/local/tmp/other.dex`,
+    `${expectedSha256.slice(0, 32)}  ${remotePath}`,
+    `prefix ${expectedSha256}  ${remotePath}`,
+  ]) {
+    const deployer = new DexDeployer({ remotePath, base64: payload });
+    const bridge = {
+      executeShell: async (_serial: string, cmd: string) => {
+        if (cmd.startsWith('sha256sum ')) return badOut;
+        if (cmd.startsWith('command -v sha256sum')) return '/system/bin/sha256sum';
+        return '';
+      },
+    } as unknown as AdbBridge;
+    await assert.rejects(deployer.ensureDeployed(bridge, 'device-malformed-sha'), /sha256_missing_or_malformed/);
+  }
+
+  // 5. Missing sha256sum uses strict wc -c fallback, discloses mode, and never leaks raw serial to stderr
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payload });
+    const rawSerial = 'RAW_FALLBACK_SERIAL_77';
+    const stderrLines: string[] = [];
+    const origErr = console.error;
+    console.error = (...args: unknown[]) => { stderrLines.push(args.map(String).join(' ')); };
+    try {
+      const bridge = {
+        executeShell: async (_serial: string, cmd: string) => {
+          if (cmd.startsWith('sha256sum ')) throw new Error('sha256sum: not found');
+          if (cmd.startsWith('command -v sha256sum')) return '';
+          if (cmd.startsWith('wc -c < ')) return `${expectedSize}\n`;
+          return '';
+        },
+      } as unknown as AdbBridge;
+      await deployer.ensureDeployed(bridge, rawSerial);
+      assert.equal(deployer.getVerificationMode(rawSerial), 'size_fallback');
+      assert.ok(stderrLines.some((l) => l.includes('not cryptographic integrity')));
+      assert.ok(!stderrLines.join('\n').includes(rawSerial));
+    } finally {
+      console.error = origErr;
+    }
+  }
+
+  // 6. Malformed wc -c / ls -l style output rejected in size fallback
+  for (const badSizeOut of [`-rw-r--r-- 1 root root ${expectedSize} 2026-01-01 00:00 test.dex`, `${expectedSize} bytes`, '999']) {
+    const deployer = new DexDeployer({ remotePath, base64: payload });
+    const bridge = {
+      executeShell: async (_serial: string, cmd: string) => {
+        if (cmd.startsWith('sha256sum ')) throw new Error('sha256sum: not found');
+        if (cmd.startsWith('command -v sha256sum')) return '';
+        if (cmd.startsWith('wc -c < ')) return badSizeOut;
+        return '';
+      },
+    } as unknown as AdbBridge;
+    await assert.rejects(
+      deployer.ensureDeployed(bridge, 'device-bad-size'),
+      /size_malformed|size_mismatch/
+    );
+  }
+
+  // 7. Read-only redeployment recovers cleanly when existing DEX fails SHA-256
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payload });
+    let phase: 'stale' | 'fresh' = 'stale';
+    const bridge = {
+      executeShell: async (_serial: string, cmd: string) => {
+        if (cmd.startsWith('sha256sum ')) {
+          return `${phase === 'stale' ? 'f'.repeat(64) : expectedSha256}  ${remotePath}`;
+        }
+        if (cmd.startsWith('rm -f ') && cmd.includes('base64 -d') && cmd.includes('chmod 444')) {
+          phase = 'fresh';
+          return '';
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+    await deployer.ensureDeployed(bridge, 'device-redeploy');
+    assert.equal(phase, 'fresh');
+    assert.equal(deployer.getVerificationMode('device-redeploy'), 'sha256');
+  }
+
+  // 8. Cache invalidation helper detects missing/corrupt DEX execution errors
+  assert.equal(DexDeployer.isMissingOrCorruptDexError('java.lang.ClassNotFoundException: devgen.DevGenClip'), true);
+  assert.equal(DexDeployer.isMissingOrCorruptDexError('Failed to open dex file'), true);
+  assert.equal(DexDeployer.isMissingOrCorruptDexError('DEVGEN_CLIP_OK'), false);
+});
+
+test('P0 regression: text input never leaks expected or actual sentinels in serialized MCP responses, snapshots, or friction.jsonl', async (t) => {
+  const EXPECTED = 'SENSITIVE_EXPECTED_OTP_839271';
+  const ACTUAL = 'SENSITIVE_ACTUAL_MESSAGE_927184';
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-p0-privacy-'));
+  FrictionLogger.setBaseDir(root);
+  t.after(() => {
+    FrictionLogger.setBaseDir(path.resolve('.devgen', 'logs'));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const makeMcpHarness = async (options: {
+    xml: string;
+    executeShell?: (serial: string, cmd: string) => Promise<string>;
+    postXml?: string;
+    packageName?: string;
+  }) => {
+    const pkg = options.packageName ?? 'com.example.otp';
+    const server = new Server({ name: 'p0-privacy-test', version: '1.0.0' }, { capabilities: { tools: {}, prompts: {} } });
+    const client = new Client({ name: 'p0-privacy-client', version: '1.0.0' });
+    const bridge = {
+      resolveActiveSerial: async () => 'mock-p0-serial',
+      invalidateHierarchyCache: () => {},
+      executeShell: options.executeShell ?? (async () => ''),
+      dumpUiHierarchy: async () => options.xml,
+      dismissKeyboard: async () => ({ status: 'dismissed' as const, backKeyDispatched: true }),
+      readScreenContext: async () => ({
+        xml: options.postXml ?? options.xml,
+        treePackage: pkg,
+        foregroundPackage: pkg,
+        foregroundActivity: 'MainActivity',
+        consistent: true,
+        settled: true,
+        settleLatencyMs: 20,
+        settleEvidence: 'CONSECUTIVE_DUMPS_AGREED' as const,
+      }),
+      getFocusedApp: async () => ({ packageName: pkg, activityName: 'MainActivity' }),
+    } as unknown as AdbBridge;
+    const touchEngine = new TouchEngine(bridge);
+    const application = Object.create(DevGenLiteMcpServer.prototype) as { registerHandlers(): void };
+    Object.assign(application, {
+      server,
+      bridge,
+      touchEngine,
+    });
+    application.registerHandlers();
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    return {
+      client,
+      touchEngine,
+      close: async () => {
+        await client.close();
+        await server.close();
+      },
+    };
+  };
+
+  const assertNoSentinels = (serialized: string, label: string) => {
+    assert.ok(!serialized.includes(EXPECTED), `${label} must not contain expected sentinel`);
+    assert.ok(!serialized.includes(ACTUAL), `${label} must not contain actual sentinel`);
+  };
+
+  // 1. Successful text input (normal verification) + 6. safe diagnostic metadata + 7. post-input nextElementsSummary
+  {
+    const xml = `<hierarchy><node package="com.example.otp" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]"><node package="com.example.otp" class="android.widget.EditText" focused="true" resource-id="com.example.otp:id/otp_input" text="${EXPECTED}" content-desc="${EXPECTED}" bounds="[0,0][200,80]"/><node package="com.example.otp" class="android.widget.Button" clickable="true" text="Verify" bounds="[0,100][200,180]"/></node></hierarchy>`;
+    const h = await makeMcpHarness({ xml, postXml: xml });
+    try {
+      const res = await h.client.callTool({
+        name: 'devgen_lite_dispatch_gesture',
+        arguments: { action: 'text', text: EXPECTED, targetPackage: 'com.example.otp', dismissKeyboard: false, verifyDelivery: true },
+      });
+      const serialized = JSON.stringify(res);
+      assert.equal(res.isError, undefined);
+      assertNoSentinels(serialized, 'successful input MCP response');
+      assert.match(serialized, /EXACT_MATCH/);
+      assert.match(serialized, /"characterCount":29/);
+      assert.match(serialized, /"dispatchMethod":"typed"/);
+      assert.match(serialized, /"verificationPerformed":true/);
+      assert.match(serialized, /Verify/);
+    } finally {
+      await h.close();
+    }
+  }
+
+  // 2, 3, 4, 5. Verification mismatch must not expose expected OR actual sentinel in MCP error OR friction.jsonl
+  {
+    const mismatchXml = `<hierarchy><node package="com.example.otp" class="android.widget.EditText" focused="true" text="${ACTUAL}" bounds="[0,0][200,80]"/></hierarchy>`;
+    const h = await makeMcpHarness({ xml: mismatchXml });
+    try {
+      const res = await h.client.callTool({
+        name: 'devgen_lite_dispatch_gesture',
+        arguments: { action: 'text', text: EXPECTED, targetPackage: 'com.example.otp', dismissKeyboard: false },
+      });
+      const serialized = JSON.stringify(res);
+      assert.equal(res.isError, true);
+      assertNoSentinels(serialized, 'mismatch MCP error response');
+      assert.match(serialized, /Input verification failed: Focused field content did not match\./);
+      const journal = fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8');
+      assertNoSentinels(journal, 'friction.jsonl after mismatch');
+      assert.match(journal, /Focused field content did not match\./);
+    } finally {
+      await h.close();
+    }
+  }
+
+  // 2b. Empty focused field mismatch
+  {
+    const emptyXml = '<hierarchy><node package="com.example.otp" class="android.widget.EditText" focused="true" text="" bounds="[0,0][200,80]"/></hierarchy>';
+    const h = await makeMcpHarness({ xml: emptyXml });
+    try {
+      const res = await h.client.callTool({
+        name: 'devgen_lite_dispatch_gesture',
+        arguments: { action: 'text', text: EXPECTED, targetPackage: 'com.example.otp', dismissKeyboard: false },
+      });
+      const serialized = JSON.stringify(res);
+      assert.equal(res.isError, true);
+      assertNoSentinels(serialized, 'empty-field MCP error response');
+      assert.match(serialized, /Input verification failed: Focused field was empty\./);
+    } finally {
+      await h.close();
+    }
+  }
+
+  // 7. Direct verificationSnapshot redaction & redacted waitForScreenSettled convergence
+  {
+    const actualXml = `<hierarchy><node package="com.example.otp" class="android.widget.EditText" focused="true" text="${ACTUAL}" content-desc="${ACTUAL}" bounds="[0,0][200,80]"/></hierarchy>`;
+    const bridge = {
+      resolveActiveSerial: async () => 'snap-serial',
+      invalidateHierarchyCache: () => {},
+      executeShell: async () => '',
+      dumpUiHierarchy: async () => actualXml,
+    } as unknown as AdbBridge;
+    const directRes = await new TouchEngine(bridge).inputText(ACTUAL, {
+      dismissKeyboard: false,
+      packageName: 'com.example.otp',
+    });
+    assertNoSentinels(JSON.stringify(directRes), 'direct TouchEngine.inputText result');
+    assert.equal(directRes.verificationSnapshot?.redacted, true);
+    assert.match(directRes.verificationSnapshot?.xml ?? '', /text="\[REDACTED\]"/);
+    assert.deepEqual(directRes.target, { length: ACTUAL.length, method: 'typed' });
+
+    const settleBridge = new AdbBridge();
+    let reads = 0;
+    settleBridge.dumpUiHierarchy = async () => { reads++; return actualXml; };
+    const settled = await settleBridge.waitForScreenSettled(
+      'snap-serial',
+      '<hierarchy><node package="com.example.otp" class="android.widget.EditText" focused="true" text="" bounds="[0,0][200,80]"/></hierarchy>',
+      500,
+      directRes.verificationSnapshot
+    );
+    assert.equal(settled.settled, true);
+    assert.equal(settled.transitionOccurred, true);
+    assert.equal(settled.settleEvidence, 'CONSECUTIVE_DUMPS_AGREED');
+    assert.equal(reads, 1);
+  }
+
+  // 8. Unicode & multiline behavior (clipboard success + clipboard failure without leaking sentinel)
+  {
+    const unicodePayload = `বাংলা ${EXPECTED}\nline2`;
+    const xml = `<hierarchy><node package="com.example.otp" class="android.widget.EditText" focused="true" text="${unicodePayload.replace(/\n/g, '&#10;')}" bounds="[0,0][200,80]"/></hierarchy>`;
+    ClipboardHelper.clearDeploymentCache('mock-p0-serial');
+    let clipboardOk = true;
+    const origSetClipboard = ClipboardHelper.setClipboard;
+    ClipboardHelper.setClipboard = async () => clipboardOk;
+    try {
+      const okHarness = await makeMcpHarness({ xml });
+      try {
+        const okRes = await okHarness.client.callTool({
+          name: 'devgen_lite_dispatch_gesture',
+          arguments: { action: 'text', text: unicodePayload, targetPackage: 'com.example.otp', dismissKeyboard: false },
+        });
+        const serialized = JSON.stringify(okRes);
+        assert.equal(okRes.isError, undefined, serialized);
+        assertNoSentinels(serialized, 'unicode clipboard success response');
+        assert.match(serialized, /"dispatchMethod":"clipboard"/);
+        assert.match(serialized, /EXACT_MATCH/);
+      } finally {
+        await okHarness.close();
+      }
+
+      clipboardOk = false;
+      const failHarness = await makeMcpHarness({ xml });
+      try {
+        const failRes = await failHarness.client.callTool({
+          name: 'devgen_lite_dispatch_gesture',
+          arguments: { action: 'text', text: unicodePayload, targetPackage: 'com.example.otp', dismissKeyboard: false },
+        });
+        const serialized = JSON.stringify(failRes);
+        assert.equal(failRes.isError, true);
+        assertNoSentinels(serialized, 'unicode clipboard failure response');
+        assert.match(serialized, /could not set device clipboard/);
+      } finally {
+        await failHarness.close();
+      }
+    } finally {
+      ClipboardHelper.setClipboard = origSetClipboard;
+    }
+  }
+
+  // 9. Password-field verification stays safely unverifiable and leak-free
+  {
+    const pwXml = `<hierarchy><node package="com.example.otp" class="android.widget.EditText" focused="true" password="true" text="${ACTUAL}" bounds="[0,0][200,80]"/></hierarchy>`;
+    const h = await makeMcpHarness({ xml: pwXml });
+    try {
+      const res = await h.client.callTool({
+        name: 'devgen_lite_dispatch_gesture',
+        arguments: { action: 'text', text: EXPECTED, targetPackage: 'com.example.otp', dismissKeyboard: false },
+      });
+      const serialized = JSON.stringify(res);
+      assert.equal(res.isError, undefined);
+      assertNoSentinels(serialized, 'password field MCP response');
+      assert.match(serialized, /MASKED_UNVERIFIABLE/);
+    } finally {
+      await h.close();
+    }
+  }
+
+  // 10. Fast-path (verifyDelivery: false) never leaks sentinels
+  {
+    const fastXml = `<hierarchy><node package="com.example.otp" class="android.widget.EditText" focused="true" text="${ACTUAL}" bounds="[0,0][200,80]"/></hierarchy>`;
+    const h = await makeMcpHarness({ xml: fastXml, postXml: fastXml });
+    try {
+      const res = await h.client.callTool({
+        name: 'devgen_lite_dispatch_gesture',
+        arguments: { action: 'text', text: EXPECTED, targetPackage: 'com.example.otp', verifyDelivery: false, dismissKeyboard: false },
+      });
+      const serialized = JSON.stringify(res);
+      assert.equal(res.isError, undefined);
+      assertNoSentinels(serialized, 'fast-path MCP response');
+      assert.match(serialized, /"verificationPerformed":false/);
+      assert.match(serialized, /FAST_PATH_DISPATCHED/);
+    } finally {
+      await h.close();
+    }
+  }
+
+  // Final check across entire friction.jsonl file
+  const finalJournal = fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8');
+  assertNoSentinels(finalJournal, 'entire friction.jsonl');
+});
+
+test('P1 privacy: friction logs pseudonymize device serials and omit package/crash details by default', async (t) => {
+  const RAW_SERIAL = 'RAW_DEVICE_SERIAL_XYZ987';
+  const OTHER_SERIAL = 'RAW_DEVICE_SERIAL_OTHER';
+  const PKG = 'com.private.banking.app';
+  const CRASH_DETAIL = `FATAL EXCEPTION: main\nProcess: ${PKG}, PID: 1234\njava.lang.IllegalStateException: crash`;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-p1-privacy-'));
+  const prevEnv = process.env.DEVGEN_FRICTION_LOG_PACKAGES;
+  delete process.env.DEVGEN_FRICTION_LOG_PACKAGES;
+  FrictionLogger.setBaseDir(root);
+  t.after(() => {
+    if (prevEnv === undefined) delete process.env.DEVGEN_FRICTION_LOG_PACKAGES;
+    else process.env.DEVGEN_FRICTION_LOG_PACKAGES = prevEnv;
+    FrictionLogger.setBaseDir(path.resolve('.devgen', 'logs'));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  // Stable hashing & idempotency
+  const hashA1 = FrictionLogger.pseudonymizeSerial(RAW_SERIAL);
+  const hashA2 = FrictionLogger.pseudonymizeSerial(RAW_SERIAL);
+  const hashB = FrictionLogger.pseudonymizeSerial(OTHER_SERIAL);
+  assert.ok(hashA1 && /^device:[0-9a-f]{12}$/.test(hashA1));
+  assert.equal(hashA1, hashA2);
+  assert.notEqual(hashA1, hashB);
+  assert.equal(FrictionLogger.pseudonymizeSerial(hashA1), hashA1);
+  assert.ok(!hashA1.includes(RAW_SERIAL));
+
+  // Default: raw serial hashed, targetPackage & APP_CRASH details omitted
+  FrictionLogger.record({
+    timestamp: new Date().toISOString(),
+    toolName: 'gesture_crash_watchdog',
+    errorMessage: 'Application Fatal Crash or ANR detected in Android OS telemetry!',
+    type: 'APP_CRASH',
+    targetPackage: PKG,
+    serial: RAW_SERIAL,
+    details: CRASH_DETAIL,
+  });
+
+  const defaultLine = fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8').trim();
+  assert.ok(!defaultLine.includes(RAW_SERIAL), 'raw serial must not be persisted');
+  assert.ok(!defaultLine.includes(PKG), 'targetPackage must not be persisted by default');
+  assert.ok(!defaultLine.includes('FATAL EXCEPTION'), 'APP_CRASH details must not be persisted by default');
+  const parsedDefault = JSON.parse(defaultLine) as Record<string, unknown>;
+  assert.equal(parsedDefault.serial, hashA1);
+  assert.equal(parsedDefault.targetPackage, undefined);
+  assert.equal(parsedDefault.details, undefined);
+
+  // Opt-in: DEVGEN_FRICTION_LOG_PACKAGES=1 allows package + crash details, while serial stays hashed
+  process.env.DEVGEN_FRICTION_LOG_PACKAGES = '1';
+  FrictionLogger.record({
+    timestamp: new Date().toISOString(),
+    toolName: 'gesture_crash_watchdog',
+    errorMessage: 'Application Fatal Crash or ANR detected in Android OS telemetry!',
+    type: 'APP_CRASH',
+    targetPackage: PKG,
+    serial: RAW_SERIAL,
+    details: CRASH_DETAIL,
+  });
+  const lines = fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8').trim().split('\n');
+  assert.equal(lines.length, 2);
+  const parsedOptIn = JSON.parse(lines[1]) as Record<string, unknown>;
+  assert.equal(parsedOptIn.serial, hashA1);
+  assert.equal(parsedOptIn.targetPackage, PKG);
+  assert.equal(parsedOptIn.details, CRASH_DETAIL);
+
+  // Crash radar stderr must not log raw serial on failure
+  const stderrLines: string[] = [];
+  const origConsoleError = console.error;
+  console.error = (...args: unknown[]) => { stderrLines.push(args.map(String).join(' ')); };
+  try {
+    const failingBridge = {
+      executeShell: async () => { throw new Error('logcat unavailable'); },
+    } as unknown as AdbBridge;
+    const alert = await SubconsciousAnomalyRadar.inspectCrash(failingBridge, RAW_SERIAL, PKG);
+    assert.equal(alert, null);
+  } finally {
+    console.error = origConsoleError;
+  }
+  const combinedStderr = stderrLines.join('\n');
+  assert.ok(!combinedStderr.includes(RAW_SERIAL), 'crash radar stderr must not contain raw serial');
+  assert.ok(combinedStderr.includes(hashA1), 'crash radar stderr should include pseudonymized device tag');
+});
+
+test('P2 privacy: MCP crash alerts suppress raw logcat excerpts and sentinels by default while keeping safe structured diagnostics', async (t) => {
+  const TOKEN = 'PRIVATE_TOKEN_CRASH_839271';
+  const USER_TEXT = 'PRIVATE_USER_TEXT_927184';
+  const FILE_PATH = 'PRIVATE_FILE_PATH_731902';
+  const PKG = 'com.example.crashp2';
+  const RAW_SERIAL = 'SERIAL_P2_CRASH_001';
+  const javaCrash = [
+    `11-16 11:34:59.808 26997 26997 E AndroidRuntime: FATAL EXCEPTION: main`,
+    `11-16 11:34:59.808 26997 26997 E AndroidRuntime: Process: ${PKG}, PID: 26997`,
+    `11-16 11:34:59.808 26997 26997 E AndroidRuntime: java.lang.IllegalStateException: Auth failed token=${TOKEN} input=${USER_TEXT} path=/data/user/0/${FILE_PATH}/session.db`,
+    `11-16 11:34:59.808 26997 26997 E AndroidRuntime: \tat com.example.crashp2.MainActivity.onCreate(MainActivity.kt:42)`,
+    `11-16 11:34:59.808 26997 26997 E AndroidRuntime: \tat com.example.crashp2.BadFrame.load(/data/${FILE_PATH}/bad.kt:9)`,
+    `11-16 11:34:59.808 26997 26997 E AndroidRuntime: \tat android.app.Activity.performCreate(Activity.java:8595)`,
+    `11-16 11:34:59.808 26997 26997 E AndroidRuntime: Caused by: java.io.IOException: cannot open ${FILE_PATH}`,
+  ].join('\n');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-p2-privacy-'));
+  const prevRaw = process.env.DEVGEN_INCLUDE_RAW_CRASH_EXCERPT;
+  const prevPkg = process.env.DEVGEN_FRICTION_LOG_PACKAGES;
+  delete process.env.DEVGEN_INCLUDE_RAW_CRASH_EXCERPT;
+  delete process.env.DEVGEN_FRICTION_LOG_PACKAGES;
+  FrictionLogger.setBaseDir(root);
+  const stderrLines: string[] = [];
+  const origConsoleError = console.error;
+  console.error = (...args: unknown[]) => { stderrLines.push(args.map(String).join(' ')); };
+
+  t.after(() => {
+    console.error = origConsoleError;
+    if (prevRaw === undefined) delete process.env.DEVGEN_INCLUDE_RAW_CRASH_EXCERPT;
+    else process.env.DEVGEN_INCLUDE_RAW_CRASH_EXCERPT = prevRaw;
+    if (prevPkg === undefined) delete process.env.DEVGEN_FRICTION_LOG_PACKAGES;
+    else process.env.DEVGEN_FRICTION_LOG_PACKAGES = prevPkg;
+    FrictionLogger.setBaseDir(path.resolve('.devgen', 'logs'));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const assertNoCrashSentinels = (text: string, label: string) => {
+    assert.ok(!text.includes(TOKEN), `${label} must not contain token sentinel`);
+    assert.ok(!text.includes(USER_TEXT), `${label} must not contain user-text sentinel`);
+    assert.ok(!text.includes(FILE_PATH), `${label} must not contain file-path sentinel`);
+    assert.ok(!text.includes(RAW_SERIAL), `${label} must not contain raw serial`);
+  };
+
+  // 1. Actual serialized MCP response via tap (checkInteractionHealth / observeContactOutcome)
+  const server = new Server({ name: 'p2-privacy-test', version: '1.0.0' }, { capabilities: { tools: {}, prompts: {} } });
+  const client = new Client({ name: 'p2-privacy-client', version: '1.0.0' });
+  const xml = `<hierarchy><node package="${PKG}" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]"/></hierarchy>`;
+  const bridge = {
+    resolveActiveSerial: async () => RAW_SERIAL,
+    invalidateHierarchyCache: () => {},
+    getResolution: async () => ({ width: 1080, height: 1920 }),
+    executeShell: async (_serial: string, cmd: string) => (cmd.includes('logcat -d -b crash') ? javaCrash : ''),
+    readScreenContext: async () => ({
+      xml,
+      treePackage: PKG,
+      foregroundPackage: PKG,
+      foregroundActivity: 'MainActivity',
+      consistent: true,
+      settled: true,
+      settleLatencyMs: 10,
+      settleEvidence: 'CONSECUTIVE_DUMPS_AGREED' as const,
+    }),
+    getFocusedApp: async () => ({ packageName: PKG, activityName: 'MainActivity' }),
+  } as unknown as AdbBridge;
+  const application = Object.create(DevGenLiteMcpServer.prototype) as { registerHandlers(): void };
+  Object.assign(application, { server, bridge, touchEngine: new TouchEngine(bridge) });
+  application.registerHandlers();
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  try {
+    const res = await client.callTool({
+      name: 'devgen_lite_dispatch_gesture',
+      arguments: { action: 'tap', x: 100, y: 100, targetPackage: PKG, settle: false },
+    });
+    const serialized = JSON.stringify(res);
+    assert.equal(res.isError, undefined);
+    assertNoCrashSentinels(serialized, 'default MCP crash alert response');
+    assert.match(serialized, /APP_CRASH_OR_ANR/);
+    assert.match(serialized, /Incident ID: crash:[0-9a-f]{12}/);
+    assert.match(serialized, /JAVA_CRASH/);
+    assert.match(serialized, /11-16 11:34:59\.808/);
+    assert.match(serialized, /java\.lang\.IllegalStateException/);
+    assert.match(serialized, /MainActivity\.onCreate\(MainActivity\.kt:42\)/);
+    assert.match(serialized, /Message: \[REDACTED by default\]/);
+    assert.doesNotMatch(serialized, /BadFrame/);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+
+  // 2. friction.jsonl must not contain sentinels even when DEVGEN_FRICTION_LOG_PACKAGES=1
+  const journalDefault = fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8');
+  assertNoCrashSentinels(journalDefault, 'friction.jsonl default');
+  assertNoCrashSentinels(stderrLines.join('\n'), 'stderr default');
+
+  process.env.DEVGEN_FRICTION_LOG_PACKAGES = '1';
+  const alertWithPkgLog = await SubconsciousAnomalyRadar.inspectCrash(
+    { executeShell: async () => `${javaCrash}\n` } as unknown as AdbBridge,
+    'serial-p2-pkg-optin',
+    PKG
   );
+  assert.ok(alertWithPkgLog);
+  assert.equal(alertWithPkgLog.diagnostic?.rawExcerptIncluded, false);
+  assertNoCrashSentinels(JSON.stringify(alertWithPkgLog), 'inspectCrash with package logging only');
 
-  // 2. Succeeds when size strictly matches expected byte size
-  const validBridge = {
-    executeShell: async (_serial: string, cmd: string) => {
-      if (cmd.includes('ls -l')) {
-        return `-rw-r--r-- 1 root root ${expectedSize} 2026-01-01 00:00 test.dex`;
-      }
-      return '';
+  // 3. ANR and native crash classification stay safe and leak-free
+  const anrLog = `11-16 12:00:01.123 100 100 E ActivityManager: ANR in ${PKG} (${PKG}/.MainActivity)\nReason: ${USER_TEXT} ${TOKEN} /data/${FILE_PATH}`;
+  const anrAlert = await SubconsciousAnomalyRadar.inspectCrash(
+    { executeShell: async () => anrLog } as unknown as AdbBridge,
+    'serial-p2-anr',
+    PKG
+  );
+  assert.equal(anrAlert?.diagnostic?.classification, 'ANR');
+  assert.equal(anrAlert?.diagnostic?.exceptionType, 'ANR');
+  assertNoCrashSentinels(JSON.stringify(anrAlert), 'ANR alert default');
+
+  const nativeLog = `11-16 12:01:02.456 200 200 F libc: Fatal signal 11 (SIGSEGV), code 1, fault addr 0x0 in tid 200 (${PKG})\n#00 pc 0x1234 /data/${FILE_PATH}/${TOKEN}`;
+  const nativeAlert = await SubconsciousAnomalyRadar.inspectCrash(
+    { executeShell: async () => nativeLog } as unknown as AdbBridge,
+    'serial-p2-native',
+    PKG
+  );
+  assert.equal(nativeAlert?.diagnostic?.classification, 'NATIVE_CRASH');
+  assert.match(nativeAlert?.diagnostic?.exceptionType ?? '', /SIGSEGV/);
+  assertNoCrashSentinels(JSON.stringify(nativeAlert), 'native crash alert default');
+
+  // 4. Explicit local opt-in DEVGEN_INCLUDE_RAW_CRASH_EXCERPT=1 works only when enabled
+  process.env.DEVGEN_INCLUDE_RAW_CRASH_EXCERPT = '1';
+  const rawOptInAlert = await SubconsciousAnomalyRadar.inspectCrash(
+    { executeShell: async () => javaCrash } as unknown as AdbBridge,
+    'serial-p2-raw-optin',
+    PKG
+  );
+  assert.equal(rawOptInAlert?.diagnostic?.rawExcerptIncluded, true);
+  assert.equal(rawOptInAlert?.diagnostic?.messageRedacted, false);
+  assert.match(rawOptInAlert?.details ?? '', /\[Raw local excerpt — DEVGEN_INCLUDE_RAW_CRASH_EXCERPT=1\]/);
+  assert.ok(rawOptInAlert?.details.includes(TOKEN));
+});
+
+test('Phase 4 review: redactInputFieldText handles quoted >, single quotes, escaped entities, Unicode, and multiline values', () => {
+  const cases = [
+    {
+      name: 'literal > inside double-quoted attribute',
+      xml: '<hierarchy><node class="android.widget.EditText" text="a > SECRET_GT" bounds="[0,0][100,50]"/><node class="android.widget.Button" text="OK" bounds="[0,60][100,100]"/></hierarchy>',
+      forbidden: 'SECRET_GT',
+      preserved: 'text="OK"',
     },
-  } as unknown as AdbBridge;
+    {
+      name: 'single-quoted text and matching content-desc',
+      xml: "<hierarchy><node class='android.widget.EditText' text='SECRET_SQ' content-desc='SECRET_SQ' bounds='[0,0][100,50]'/></hierarchy>",
+      forbidden: 'SECRET_SQ',
+      preserved: "text='[REDACTED]'",
+    },
+    {
+      name: 'XML-escaped entities',
+      xml: '<hierarchy><node class="android.widget.EditText" text="SECRET&quot;&gt;&amp;VAL" bounds="[0,0][100,50]"/></hierarchy>',
+      forbidden: 'SECRET',
+      preserved: 'text="[REDACTED]"',
+    },
+    {
+      name: 'Unicode and multiline text',
+      xml: '<hierarchy><node class="android.widget.EditText" text="বাংলা 🔒 SECRET_UNI\nline2" bounds="[0,0][100,50]"/></hierarchy>',
+      forbidden: 'SECRET_UNI',
+      preserved: 'text="[REDACTED]"',
+    },
+  ];
+  for (const c of cases) {
+    const out = UiNodeFinder.redactInputFieldText(c.xml);
+    assert.ok(!out.includes(c.forbidden), `${c.name}: must redact ${c.forbidden}`);
+    assert.ok(out.includes(c.preserved), `${c.name}: must preserve ${c.preserved}`);
+  }
+});
 
-  await assert.doesNotReject(deployer.ensureDeployed(validBridge, 'device-valid'));
+test('Phase 1 privacy: centralized redaction protects password and editable fields across inspect, wait, touch, errors, and temp cleanup', async (t) => {
+  const PW_TEXT = 'PHASE1_PW_SECRET_441209';
+  const PW_DESC = 'PHASE1_PW_DESC_559301';
+  const EDIT_TEXT = 'PHASE1_EDIT_SECRET_882104';
+  const PKG = 'com.example.phase1';
+  const screenXml = [
+    '<hierarchy>',
+    `<node package="${PKG}" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]">`,
+    `<node package="${PKG}" text="Account Header" class="android.widget.TextView" bounds="[0,0][1080,100]"/>`,
+    `<node text="${PW_TEXT}" content-desc="${PW_DESC}" password="true" resource-id="${PKG}:id/pw_field" class="android.widget.EditText" package="${PKG}" bounds="[0,120][1080,220]"/>`,
+    `<node class='android.widget.EditText' package='${PKG}' resource-id='${PKG}:id/email_input' text='${EDIT_TEXT}...' content-desc='${EDIT_TEXT}...' bounds='[0,240][1080,340]'/>`,
+    `<node package="${PKG}" class="android.widget.Button" clickable="true" text="Submit" resource-id="${PKG}:id/btn_submit" bounds="[0,400][1080,500]"/>`,
+    '</node></hierarchy>',
+  ].join('');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-phase1-privacy-'));
+  FrictionLogger.setBaseDir(root);
+  t.after(() => {
+    FrictionLogger.setBaseDir(path.resolve('.devgen', 'logs'));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const assertNoSecrets = (text: string, label: string) => {
+    assert.ok(!text.includes(PW_TEXT), `${label} must not contain password text sentinel`);
+    assert.ok(!text.includes(PW_DESC), `${label} must not contain password desc sentinel`);
+    assert.ok(!text.includes(EDIT_TEXT), `${label} must not contain editable field sentinel`);
+  };
+
+  // Password content-desc is redacted even when it differs from password text
+  const redactedXml = UiNodeFinder.redactInputFieldText(screenXml);
+  assertNoSecrets(redactedXml, 'redactInputFieldText');
+  assert.ok(redactedXml.includes('Account Header'));
+  assert.ok(redactedXml.includes('Submit'));
+
+  // Run real MCP tools over InMemoryTransport
+  const server = new Server({ name: 'phase1-privacy-test', version: '1.0.0' }, { capabilities: { tools: {}, prompts: {} } });
+  const client = new Client({ name: 'phase1-privacy-client', version: '1.0.0' });
+  const bridge = {
+    resolveActiveSerial: async () => 'phase1-serial',
+    invalidateHierarchyCache: () => {},
+    getResolution: async () => ({ width: 1080, height: 1920 }),
+    getDisplayRefreshRateInfo: async () => ({ rate: 60, isFallback: false }),
+    getKeyboardState: async () => ({ isKeyboardOpen: false, keyboardHeight: 0, occludedY: 1920 }),
+    executeShell: async () => '',
+    dumpUiHierarchy: async () => screenXml,
+    waitForScreenSettled: async () => ({
+      settledXml: screenXml,
+      settleLatencyMs: 25,
+      transitionOccurred: true,
+      settled: true,
+      settleEvidence: 'CONSECUTIVE_DUMPS_AGREED' as const,
+    }),
+    readScreenContext: async () => ({
+      xml: screenXml,
+      treePackage: PKG,
+      foregroundPackage: PKG,
+      foregroundActivity: 'LoginActivity',
+      consistent: true,
+      settled: true,
+      settleLatencyMs: 15,
+      settleEvidence: 'CONSECUTIVE_DUMPS_AGREED' as const,
+      hierarchyCapturedAt: Date.now(),
+    }),
+    getFocusedApp: async () => ({ packageName: PKG, activityName: 'LoginActivity' }),
+  } as unknown as AdbBridge;
+  const application = Object.create(DevGenLiteMcpServer.prototype) as { registerHandlers(): void };
+  Object.assign(application, { server, bridge, touchEngine: new TouchEngine(bridge) });
+  application.registerHandlers();
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  try {
+    // 1. devgen_lite_inspect_screen
+    const insp = await client.callTool({ name: 'devgen_lite_inspect_screen', arguments: { targetPackage: PKG, fresh: true } });
+    const inspJson = JSON.stringify(insp);
+    assertNoSecrets(inspJson, 'devgen_lite_inspect_screen');
+    assert.ok(inspJson.includes('Account Header'));
+    assert.ok(inspJson.includes('Submit'));
+    assert.ok(inspJson.includes('pw_field'));
+    assert.ok(inspJson.includes('email_input'));
+
+    // 2. devgen_lite_wait_for_change (empty -> filled screen delta)
+    bridge.dumpUiHierarchy = async () => `<hierarchy><node package="${PKG}" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]"/></hierarchy>`;
+    const wait = await client.callTool({ name: 'devgen_lite_wait_for_change', arguments: { maxWaitMs: 200 } });
+    assertNoSecrets(JSON.stringify(wait), 'devgen_lite_wait_for_change');
+    bridge.dumpUiHierarchy = async () => screenXml;
+
+    // 3. tap, swipe, flick nextElementsSummary
+    const tap = await client.callTool({ name: 'devgen_lite_dispatch_gesture', arguments: { action: 'tap', x: 100, y: 450, targetPackage: PKG } });
+    assertNoSecrets(JSON.stringify(tap), 'tap response');
+    const swipe = await client.callTool({ name: 'devgen_lite_dispatch_gesture', arguments: { action: 'swipe', x1: 100, y1: 1200, x2: 100, y2: 400, targetPackage: PKG } });
+    assertNoSecrets(JSON.stringify(swipe), 'swipe response');
+    const flick = await client.callTool({ name: 'devgen_lite_dispatch_gesture', arguments: { action: 'scroll_up', targetPackage: PKG } });
+    assertNoSecrets(JSON.stringify(flick), 'flick response');
+
+    // 4. element-not-found error (getScreenSummary) -> MCP error AND friction.jsonl
+    const notFound = await client.callTool({ name: 'devgen_lite_dispatch_gesture', arguments: { action: 'tap', targetLabel: 'DoesNotExist', targetPackage: PKG } });
+    assert.equal(notFound.isError, true);
+    assertNoSecrets(JSON.stringify(notFound), 'element-not-found error');
+    const journal = fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8');
+    assertNoSecrets(journal, 'friction.jsonl after element-not-found');
+  } finally {
+    await client.close();
+    await server.close();
+  }
+
+  // 5. Fallback temp XML cleanup on Attempt 1 success, Attempt 2 failure, and zero rm on fast path
+  {
+    const origDump = InspectHelper.dumpHierarchy;
+    try {
+      // Attempt 1 success
+      InspectHelper.dumpHierarchy = async () => undefined;
+      const cmds1: string[] = [];
+      const b1 = new AdbBridge();
+      b1.executeShell = async (_s, cmd) => {
+        cmds1.push(cmd);
+        return cmd.includes('uiautomator dump --compressed') ? '<hierarchy><node text="ok"/></hierarchy>' : '';
+      };
+      const xml1 = await b1.dumpUiHierarchy('clean-dev-1', { forceFresh: true });
+      assert.match(xml1, /<hierarchy/);
+      assert.ok(cmds1.some((c) => c === 'rm -f /data/local/tmp/devgen_dump_clean-dev-1.xml'), 'Attempt 1 success must clean up temp XML');
+
+      // Attempt 1 + Attempt 2 failure
+      const cmds2: string[] = [];
+      const b2 = new AdbBridge();
+      b2.executeShell = async (_s, cmd) => {
+        cmds2.push(cmd);
+        if (cmd.includes('uiautomator dump')) throw new Error('dump failed');
+        return '';
+      };
+      await assert.rejects(b2.dumpUiHierarchy('clean-dev-2', { forceFresh: true }), /dump failed/);
+      assert.ok(cmds2.some((c) => c === 'rm -f /data/local/tmp/devgen_dump_clean-dev-2.xml'), 'Attempt 2 failure must clean up temp XML');
+
+      // Fast path success does NOT invoke rm -f
+      InspectHelper.dumpHierarchy = async () => '<hierarchy><node text="fast"/></hierarchy>';
+      const cmds3: string[] = [];
+      const b3 = new AdbBridge();
+      b3.executeShell = async (_s, cmd) => { cmds3.push(cmd); return ''; };
+      const xml3 = await b3.dumpUiHierarchy('clean-dev-3', { forceFresh: true });
+      assert.match(xml3, /fast/);
+      assert.equal(cmds3.length, 0, 'Fast path must not emit temp cleanup command');
+    } finally {
+      InspectHelper.dumpHierarchy = origDump;
+    }
+  }
+});
+
+test('Nested child label redaction: findContainedLabel skips editable, password, and focused input children', async (t) => {
+  const EDIT_SECRET = 'NESTED_EDIT_SENTINEL_701428';
+  const PW_TEXT_SECRET = 'NESTED_PW_TEXT_SENTINEL_812539';
+  const PW_DESC_SECRET = 'NESTED_PW_DESC_SENTINEL_923640';
+  const EDIT_DESC_SECRET = 'NESTED_EDIT_DESC_SENTINEL_634751';
+  const PKG = 'com.example.nested';
+
+  const xml = [
+    '<hierarchy>',
+    `<node package="${PKG}" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]">`,
+    // 1. Clickable parent containing a filled EditText (small height triggers smallTargetWarnings if leaked)
+    `<node package="${PKG}" class="android.view.ViewGroup" clickable="true" bounds="[0,10][600,70]">`,
+    `<node package="${PKG}" class="android.widget.EditText" resource-id="${PKG}:id/nested_edit" text="${EDIT_SECRET}..." content-desc="${EDIT_DESC_SECRET}" bounds="[10,15][500,65]"/>`,
+    `</node>`,
+    // 2. Clickable parent containing a password="true" node with non-empty text
+    `<node package="${PKG}" class="android.view.ViewGroup" clickable="true" bounds="[0,90][600,150]">`,
+    `<node package="${PKG}" class="android.widget.EditText" password="true" resource-id="${PKG}:id/nested_pw" text="${PW_TEXT_SECRET}" bounds="[10,95][500,145]"/>`,
+    `</node>`,
+    // 3. Clickable parent containing a password="true" node with sensitive content-desc only
+    `<node package="${PKG}" class="android.view.ViewGroup" clickable="true" bounds="[0,170][600,230]">`,
+    `<node package="${PKG}" class="android.view.View" password="true" content-desc="${PW_DESC_SECRET}" bounds="[10,175][500,225]"/>`,
+    `</node>`,
+    // 4. Clickable parent containing a normal static TextView (must remain visible)
+    `<node package="${PKG}" class="android.view.ViewGroup" clickable="true" bounds="[0,250][600,350]">`,
+    `<node package="${PKG}" class="android.widget.TextView" text="Continue" bounds="[10,260][300,340]"/>`,
+    `</node>`,
+    // 5. Nested clickable + editable child alongside a safe static label
+    `<node package="${PKG}" class="android.view.ViewGroup" clickable="true" bounds="[0,370][600,490]">`,
+    `<node package="${PKG}" class="android.view.ViewGroup" clickable="true" bounds="[10,380][590,480]">`,
+    `<node package="${PKG}" class="android.widget.EditText" text="${EDIT_SECRET}" bounds="[20,390][400,430]"/>`,
+    `<node package="${PKG}" class="android.widget.TextView" text="Filter Label" bounds="[20,440][400,475]"/>`,
+    `</node>`,
+    `</node>`,
+    // 6. Clickable parent with useful resourceId suffix preserved
+    `<node package="${PKG}" class="android.view.ViewGroup" clickable="true" resource-id="${PKG}:id/card_row" bounds="[0,510][600,610]">`,
+    `<node package="${PKG}" class="android.widget.EditText" text="${EDIT_SECRET}" bounds="[10,520][400,590]"/>`,
+    `</node>`,
+    '</node></hierarchy>',
+  ].join('');
+
+  const assertNoNestedSecrets = (text: string, label: string) => {
+    for (const s of [EDIT_SECRET, PW_TEXT_SECRET, PW_DESC_SECRET, EDIT_DESC_SECRET]) {
+      assert.ok(!text.includes(s), `${label} must not contain ${s}`);
+    }
+  };
+
+  // Compact inspection check: neither parent labels nor inputs[] may expose ANY sensitive child text or desc
+  const compact = UiNodeFinder.getCompactInspection(xml, PKG);
+  assertNoNestedSecrets(JSON.stringify(compact), 'getCompactInspection');
+  assert.ok(compact.clickables.some((c) => c.label === 'Continue'));
+  assert.ok(compact.clickables.some((c) => c.label === 'Filter Label'));
+  assert.ok(compact.clickables.some((c) => c.resourceIdSuffix === 'card_row'));
+  assert.ok(compact.inputs.some((i) => i.resourceIdSuffix === 'nested_edit'));
+  assert.ok(compact.inputs.some((i) => i.resourceIdSuffix === 'nested_pw' && i.password === true));
+
+  // Element selection by safe static label and coordinates remains intact
+  const selected = UiNodeFinder.resolveTapTarget(xml, { packageName: PKG }, 'Continue');
+  assert.ok(selected);
+  assert.deepEqual(selected.center, { x: 155, y: 300 });
+
+  // MCP inspect_screen + wait_for_change + element-not-found error + friction.jsonl
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-nested-privacy-'));
+  FrictionLogger.setBaseDir(root);
+  const server = new Server({ name: 'nested-privacy-test', version: '1.0.0' }, { capabilities: { tools: {}, prompts: {} } });
+  const client = new Client({ name: 'nested-privacy-client', version: '1.0.0' });
+  t.after(async () => {
+    await client.close();
+    await server.close();
+    FrictionLogger.setBaseDir(path.resolve('.devgen', 'logs'));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const bridge = {
+    resolveActiveSerial: async () => 'nested-serial',
+    invalidateHierarchyCache: () => {},
+    getResolution: async () => ({ width: 1080, height: 1920 }),
+    getKeyboardState: async () => ({ isKeyboardOpen: false, keyboardHeight: 0, occludedY: 1920 }),
+    executeShell: async () => '',
+    dumpUiHierarchy: async () => `<hierarchy><node package="${PKG}" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]"/></hierarchy>`,
+    waitForScreenSettled: async () => ({
+      settledXml: xml,
+      settleLatencyMs: 12,
+      transitionOccurred: true,
+      settled: true,
+      settleEvidence: 'CONSECUTIVE_DUMPS_AGREED' as const,
+    }),
+    readScreenContext: async () => ({
+      xml,
+      treePackage: PKG,
+      foregroundPackage: PKG,
+      foregroundActivity: 'NestedActivity',
+      consistent: true,
+      settled: true,
+      settleLatencyMs: 10,
+      settleEvidence: 'CONSECUTIVE_DUMPS_AGREED' as const,
+      hierarchyCapturedAt: Date.now(),
+    }),
+    getFocusedApp: async () => ({ packageName: PKG, activityName: 'NestedActivity' }),
+  } as unknown as AdbBridge;
+  const application = Object.create(DevGenLiteMcpServer.prototype) as { registerHandlers(): void };
+  Object.assign(application, { server, bridge, touchEngine: new TouchEngine(bridge) });
+  application.registerHandlers();
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+
+  const insp = await client.callTool({ name: 'devgen_lite_inspect_screen', arguments: { targetPackage: PKG, fresh: true } });
+  const inspJson = JSON.stringify(insp);
+  assertNoNestedSecrets(inspJson, 'devgen_lite_inspect_screen');
+  assert.ok(inspJson.includes('Continue'));
+  assert.ok(inspJson.includes('Filter Label'));
+  assert.ok(inspJson.includes('card_row'));
+
+  const wait = await client.callTool({ name: 'devgen_lite_wait_for_change', arguments: { maxWaitMs: 200 } });
+  assertNoNestedSecrets(JSON.stringify(wait), 'devgen_lite_wait_for_change');
+
+  const notFound = await client.callTool({ name: 'devgen_lite_dispatch_gesture', arguments: { action: 'tap', targetLabel: 'MissingTarget', targetPackage: PKG } });
+  assert.equal(notFound.isError, true);
+  assertNoNestedSecrets(JSON.stringify(notFound), 'element-not-found error');
+  assertNoNestedSecrets(fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8'), 'friction.jsonl');
+});
+
+test('Distinct content-desc suppression on EditText, focused Compose/WebView View, and nested clickable parent', async (t) => {
+  const SECRET = 'USER_SECRET';
+  const SECRET_VARIANT = 'USER_SECRET_VARIANT';
+  const PKG = 'com.example.descprivacy';
+
+  const xml = [
+    '<hierarchy>',
+    `<node package="${PKG}" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]">`,
+    // a. EditText with distinct text and content-desc, plus resource-id fallback
+    `<node package="${PKG}" class="android.widget.EditText" resource-id="${PKG}:id/search_box" text="${SECRET}" content-desc="${SECRET_VARIANT}" bounds="[0,100][1000,200]"/>`,
+    // b. Focused Compose/WebView View with distinct text and content-desc, clickable + resource-id
+    `<node package="${PKG}" class="android.view.View" focused="true" clickable="true" resource-id="${PKG}:id/compose_input" text="${SECRET}" content-desc="${SECRET_VARIANT}" bounds="[0,240][1000,340]"/>`,
+    // c. Nested clickable parent wrapping EditText with distinct text/desc (no resource-id)
+    `<node package="${PKG}" class="android.view.ViewGroup" clickable="true" bounds="[0,380][1000,480]">`,
+    `<node package="${PKG}" class="android.widget.EditText" text="${SECRET}" content-desc="${SECRET_VARIANT}" bounds="[10,390][900,470]"/>`,
+    `</node>`,
+    // Ordinary static label remains visible
+    `<node package="${PKG}" class="android.widget.Button" clickable="true" text="Save" bounds="[0,520][400,620]"/>`,
+    '</node></hierarchy>',
+  ].join('');
+
+  const assertAbsent = (text: string, label: string) => {
+    assert.ok(!text.includes(SECRET), `${label} must not contain ${SECRET}`);
+    assert.ok(!text.includes(SECRET_VARIANT), `${label} must not contain ${SECRET_VARIANT}`);
+  };
+
+  // Direct helper checks
+  assertAbsent(UiNodeFinder.redactInputFieldText(xml), 'redactInputFieldText');
+  const compact = UiNodeFinder.getCompactInspection(xml, PKG);
+  assertAbsent(JSON.stringify(compact), 'getCompactInspection');
+  assert.ok(compact.inputs.some((i) => i.label === 'search_box' && i.resourceIdSuffix === 'search_box'));
+  assert.ok(compact.inputs.some((i) => i.label === 'Text Field'));
+  assert.ok(compact.clickables.some((c) => c.label === 'compose_input' && c.resourceIdSuffix === 'compose_input'));
+  assert.ok(compact.clickables.some((c) => c.label === 'Save'));
+
+  const screenSummary = UiNodeFinder.getScreenSummary(xml, 10, PKG);
+  assertAbsent(screenSummary, 'getScreenSummary');
+  assert.ok(screenSummary.includes('search_box'));
+  assert.ok(screenSummary.includes('compose_input'));
+  assert.ok(screenSummary.includes('Save'));
+
+  for (const node of UiNodeFinder.parseNodes(xml, PKG)) {
+    assertAbsent(UiNodeFinder.getSafeDisplayLabel(node), 'getSafeDisplayLabel');
+  }
+
+  // Full MCP pipeline + error + friction.jsonl
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-desc-privacy-'));
+  FrictionLogger.setBaseDir(root);
+  const server = new Server({ name: 'desc-privacy-test', version: '1.0.0' }, { capabilities: { tools: {}, prompts: {} } });
+  const client = new Client({ name: 'desc-privacy-client', version: '1.0.0' });
+  t.after(async () => {
+    await client.close();
+    await server.close();
+    FrictionLogger.setBaseDir(path.resolve('.devgen', 'logs'));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const bridge = {
+    resolveActiveSerial: async () => 'desc-serial',
+    invalidateHierarchyCache: () => {},
+    getResolution: async () => ({ width: 1080, height: 1920 }),
+    getKeyboardState: async () => ({ isKeyboardOpen: false, keyboardHeight: 0, occludedY: 1920 }),
+    executeShell: async () => '',
+    dumpUiHierarchy: async () => `<hierarchy><node package="${PKG}" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]"/></hierarchy>`,
+    waitForScreenSettled: async () => ({
+      settledXml: xml,
+      settleLatencyMs: 12,
+      transitionOccurred: true,
+      settled: true,
+      settleEvidence: 'CONSECUTIVE_DUMPS_AGREED' as const,
+    }),
+    readScreenContext: async () => ({
+      xml,
+      treePackage: PKG,
+      foregroundPackage: PKG,
+      foregroundActivity: 'DescActivity',
+      consistent: true,
+      settled: true,
+      settleLatencyMs: 10,
+      settleEvidence: 'CONSECUTIVE_DUMPS_AGREED' as const,
+      hierarchyCapturedAt: Date.now(),
+    }),
+    getFocusedApp: async () => ({ packageName: PKG, activityName: 'DescActivity' }),
+  } as unknown as AdbBridge;
+  const application = Object.create(DevGenLiteMcpServer.prototype) as { registerHandlers(): void };
+  Object.assign(application, { server, bridge, touchEngine: new TouchEngine(bridge) });
+  application.registerHandlers();
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+
+  const insp = await client.callTool({ name: 'devgen_lite_inspect_screen', arguments: { targetPackage: PKG, fresh: true } });
+  const inspJson = JSON.stringify(insp);
+  assertAbsent(inspJson, 'devgen_lite_inspect_screen');
+  assert.ok(inspJson.includes('search_box'));
+  assert.ok(inspJson.includes('compose_input'));
+  assert.ok(inspJson.includes('Save'));
+
+  const wait = await client.callTool({ name: 'devgen_lite_wait_for_change', arguments: { maxWaitMs: 200 } });
+  assertAbsent(JSON.stringify(wait), 'devgen_lite_wait_for_change');
+
+  const notFound = await client.callTool({ name: 'devgen_lite_dispatch_gesture', arguments: { action: 'tap', targetLabel: 'MissingButton', targetPackage: PKG } });
+  assert.equal(notFound.isError, true);
+  assertAbsent(JSON.stringify(notFound), 'element-not-found error');
+  assertAbsent(fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8'), 'friction.jsonl');
 });
 

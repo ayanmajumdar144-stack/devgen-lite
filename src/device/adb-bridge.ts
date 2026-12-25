@@ -15,6 +15,7 @@ import type {
 import { ClipboardHelper } from '../touch/clipboard-helper.js';
 import { PinchHelper } from '../touch/pinch-helper.js';
 import { InspectHelper } from '../touch/inspect-helper.js';
+import { UiNodeFinder } from '../touch/ui-node-finder.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -702,24 +703,24 @@ export class AdbBridge {
     const sanitizedSerial = serial.replace(/[^a-zA-Z0-9_-]/g, '_');
     const dumpPath = `/data/local/tmp/devgen_dump_${sanitizedSerial}.xml`;
     try {
-      // 1. First attempt: use --compressed for cleaner tokens and speed. Overwrite in-place without rm overhead.
-      const res = await this.executeShell(
-        serial,
-        `uiautomator dump --compressed ${dumpPath} && cat ${dumpPath}`,
-        3500
-      );
-      if (res && res.includes('<hierarchy')) {
-        const finalXml = res.slice(res.indexOf('<hierarchy')).trim();
-        rememberSnapshot(finalXml);
-        return finalXml;
+      try {
+        // 1. First attempt: use --compressed for cleaner tokens and speed. Overwrite in-place without rm overhead.
+        const res = await this.executeShell(
+          serial,
+          `uiautomator dump --compressed ${dumpPath} && cat ${dumpPath}`,
+          3500
+        );
+        if (res && res.includes('<hierarchy')) {
+          const finalXml = res.slice(res.indexOf('<hierarchy')).trim();
+          rememberSnapshot(finalXml);
+          return finalXml;
+        }
+      } catch {
+        // Fallback on transient motion
       }
-    } catch {
-      // Fallback on transient motion
-    }
 
-    // 2. Retry with standard dump
-    await new Promise((r) => setTimeout(r, 100));
-    try {
+      // 2. Retry with standard dump
+      await new Promise((r) => setTimeout(r, 100));
       const res = await this.executeShell(
         serial,
         `uiautomator dump ${dumpPath} && cat ${dumpPath}`,
@@ -779,11 +780,19 @@ export class AdbBridge {
     const reusableSnapshot = initialSnapshot?.serial === serial &&
       Number.isFinite(snapshotAge) && snapshotAge >= 0 && snapshotAge <= 750 &&
       initialSnapshot.xml.includes('<hierarchy') ? initialSnapshot : undefined;
+    const useRedactedCompare = reusableSnapshot?.redacted === true;
+    const normalizeForCompare = (xml: string): string =>
+      useRedactedCompare ? UiNodeFinder.redactInputFieldText(xml) : xml;
     const baseline = reusableSnapshot ? { xml: reusableSnapshot.xml, capturedAt: reusableSnapshot.timestamp }
       : initialXml ? { xml: initialXml, capturedAt: undefined } : await this.readHierarchyObservation(serial, true);
     let prevXml = baseline.xml;
+    let lastRawXml = baseline.xml;
     let hierarchyCapturedAt = baseline.capturedAt;
-    let transitionOccurred = !!(initialXml && reusableSnapshot && reusableSnapshot.xml !== initialXml);
+    let transitionOccurred = !!(
+      initialXml &&
+      reusableSnapshot &&
+      reusableSnapshot.xml !== normalizeForCompare(initialXml)
+    );
 
     // Wait a calibrated micro-delay for animation/render to kick off (75ms for high responsiveness)
     await new Promise((r) => setTimeout(r, 75));
@@ -791,10 +800,12 @@ export class AdbBridge {
     while (Date.now() - startTime < safeMaxWait) {
       const current = await this.readHierarchyObservation(serial, true);
       const currentXml = current.xml;
+      const comparableXml = normalizeForCompare(currentXml);
       hierarchyCapturedAt = current.capturedAt;
-      if (currentXml !== prevXml) {
+      if (comparableXml !== prevXml) {
         transitionOccurred = true;
-        prevXml = currentXml;
+        prevXml = comparableXml;
+        lastRawXml = currentXml;
         // Fast-path: When an observation pass already spanned a full UI animation lifecycle (>= 400ms,
         // typical for network/Wi-Fi ADB roundtrips and standard Material transitions), the layout mutation has settled during the read itself.
         if (Date.now() - startTime >= 400) {
@@ -808,7 +819,7 @@ export class AdbBridge {
       }
     }
 
-    return this.settledRead(prevXml, hierarchyCapturedAt, startTime, transitionOccurred, false, 'BUDGET_EXHAUSTED');
+    return this.settledRead(lastRawXml, hierarchyCapturedAt, startTime, transitionOccurred, false, 'BUDGET_EXHAUSTED');
   }
 
   /** Shapes one watched observation: the tree it read, when it was captured, how long settling took. */

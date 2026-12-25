@@ -133,7 +133,7 @@ export async function handleTouchTool(
               }
               x = element.center.x;
               y = element.center.y;
-              resolvedLabel = UiNodeFinder.deriveCanonicalLabel(element);
+              resolvedLabel = UiNodeFinder.getSafeDisplayLabel(element);
             } else {
               throw new Error('Either "x" and "y" coordinates or "targetLabel"/"text"/"desc"/"resourceId"/"targetTag" must be provided for devgen_lite_tap.');
             }
@@ -490,9 +490,18 @@ export async function handleTouchTool(
               contactSucceeded: result.success,
             });
 
+            const targetMeta =
+              result.target && typeof result.target === 'object' && 'method' in result.target
+                ? result.target
+                : undefined;
+            const dispatchMethod = targetMeta?.method ?? 'unknown';
+            const statusMatch = /Input (?:observation|delivery): ([A-Z_]+)/.exec(result.details);
+            const verificationStatus = statusMatch ? statusMatch[1] : (verifyDelivery ? 'UNKNOWN' : 'FAST_PATH_DISPATCHED');
+            const charLabel = `${text.length} char${text.length === 1 ? '' : 's'}`;
+
             const cardLines = [
               `⌨️ Input Event: Text Injection`,
-              `• Payload: "${text}" (${text.length} chars)`,
+              `• Payload: ${charLabel} (dispatch: ${dispatchMethod}, verification: ${verifyDelivery ? verificationStatus : 'skipped'})`,
               `• Execution: ${result.details}` + autoSubmitNote,
             ];
 
@@ -500,6 +509,10 @@ export async function handleTouchTool(
               action: 'input_text',
               success: result.success,
               payloadLength: text.length,
+              characterCount: text.length,
+              dispatchMethod,
+              verificationPerformed: verifyDelivery,
+              verificationStatus,
               isAutoSubmit,
               dismissKeyboard,
               durationMs: result.durationMs,

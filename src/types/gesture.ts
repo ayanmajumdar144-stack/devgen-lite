@@ -11,7 +11,7 @@ export interface GestureResult {
   success: boolean;
   action: TouchAction;
   durationMs: number;
-  target?: Point | { from: Point; to: Point } | { text: string } | { finger1: PinchFingerPoints; finger2: PinchFingerPoints };
+  target?: Point | { from: Point; to: Point } | { length: number; method: 'typed' | 'clipboard' } | { finger1: PinchFingerPoints; finger2: PinchFingerPoints };
   details: string;
 }
 

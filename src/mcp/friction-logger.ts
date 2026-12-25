@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -56,6 +57,33 @@ export class FrictionLogger {
   }
 
   /**
+   * Produces a deterministic SHA-256 pseudonym for a device serial (not irreversible anonymization,
+   * because short hardware serials can be low-entropy) so raw serials are not persisted to friction
+   * logs or stderr diagnostics by default. The 12-hex prefix (48 bits) is sized for local correlation.
+   */
+  static pseudonymizeSerial(serial: string | undefined): string | undefined {
+    if (!serial) return undefined;
+    const trimmed = serial.trim();
+    if (!trimmed) return undefined;
+    if (/^device:[0-9a-f]{12}$/.test(trimmed)) return trimmed;
+    const digest = crypto
+      .createHash('sha256')
+      .update(`devgen-lite-serial:${trimmed}`)
+      .digest('hex')
+      .slice(0, 12);
+    return `device:${digest}`;
+  }
+
+  /**
+   * Package names and raw crash excerpts are omitted from persisted friction logs by default.
+   * Set DEVGEN_FRICTION_LOG_PACKAGES=1 to opt in during local troubleshooting.
+   */
+  static shouldLogPackageName(): boolean {
+    const raw = process.env.DEVGEN_FRICTION_LOG_PACKAGES?.trim().toLowerCase();
+    return raw === '1' || raw === 'true';
+  }
+
+  /**
    * Appends an operational friction or failure record atomically.
    * Completely non-fatal by construction: logging failures never crash the server.
    */
@@ -65,7 +93,15 @@ export class FrictionLogger {
         fs.mkdirSync(FrictionLogger.baseDir, { recursive: true });
       }
 
-      const line = JSON.stringify(entry) + '\n';
+      const logPackages = FrictionLogger.shouldLogPackageName();
+      const safeEntry: FrictionRecord = {
+        ...entry,
+        serial: FrictionLogger.pseudonymizeSerial(entry.serial),
+        targetPackage: logPackages ? entry.targetPackage : undefined,
+        details: entry.type === 'APP_CRASH' && !logPackages ? undefined : entry.details,
+      };
+
+      const line = JSON.stringify(safeEntry) + '\n';
       fs.appendFileSync(FrictionLogger.logFile, line, 'utf-8');
 
       FrictionLogger.pruneIfNeeded();
@@ -91,15 +127,24 @@ export class FrictionLogger {
     return Object.keys(sanitized).length > 0 ? sanitized : undefined;
   }
 
-  /** Removes request strings and their transport encodings from diagnostic errors. */
-  static sanitizeError(message: string, args: Record<string, unknown>): string {
+  /** Removes request strings, extra sensitive values, and their transport encodings from diagnostic errors. */
+  static sanitizeError(
+    message: string,
+    args: Record<string, unknown>,
+    extraSensitiveValues: readonly string[] = []
+  ): string {
     const values = new Set<string>();
+    const addVariants = (value: string): void => {
+      if (value.length === 0) return;
+      values.add(value);
+      values.add(JSON.stringify(value).slice(1, -1));
+      values.add(Buffer.from(value, 'utf8').toString('base64'));
+      values.add(encodeURIComponent(value));
+      values.add(value.replace(/ /g, '%s').replace(/'/g, "'\\''"));
+    };
     const visit = (value: unknown): void => {
-      if (typeof value === 'string' && value.length > 0) {
-        values.add(value);
-        values.add(JSON.stringify(value).slice(1, -1));
-        values.add(Buffer.from(value, 'utf8').toString('base64'));
-        values.add(value.replace(/ /g, '%s').replace(/'/g, "'\\''"));
+      if (typeof value === 'string') {
+        addVariants(value);
       } else if (Array.isArray(value)) {
         value.forEach(visit);
       } else if (value && typeof value === 'object') {
@@ -107,6 +152,7 @@ export class FrictionLogger {
       }
     };
     visit(args);
+    extraSensitiveValues.forEach(addVariants);
     const pattern = [...values].sort((a, b) => b.length - a.length)
       .map(value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
     return pattern ? message.replace(new RegExp(pattern, 'g'), '[REDACTED]') : message;
