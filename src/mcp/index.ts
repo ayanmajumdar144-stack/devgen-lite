@@ -16,7 +16,7 @@ const isDirectExecution =
 
 if (isDirectExecution) {
   runServer().catch((err) => {
-    console.error('Fatal MCP Server error:', err);
+    console.error('Fatal MCP Server error:', err instanceof Error ? err.message : String(err));
     process.exit(1);
   });
 }

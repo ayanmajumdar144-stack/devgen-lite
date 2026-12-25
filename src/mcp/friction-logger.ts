@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -56,6 +57,32 @@ export class FrictionLogger {
   }
 
   /**
+   * Produces a stable, non-reversible correlation tag for a device serial so raw hardware
+   * identifiers are not persisted to friction logs or stderr diagnostics by default.
+   */
+  static pseudonymizeSerial(serial: string | undefined): string | undefined {
+    if (!serial) return undefined;
+    const trimmed = serial.trim();
+    if (!trimmed) return undefined;
+    if (/^device:[0-9a-f]{12}$/.test(trimmed)) return trimmed;
+    const digest = crypto
+      .createHash('sha256')
+      .update(`devgen-lite-serial:${trimmed}`)
+      .digest('hex')
+      .slice(0, 12);
+    return `device:${digest}`;
+  }
+
+  /**
+   * Package names and raw crash excerpts are omitted from persisted friction logs by default.
+   * Set DEVGEN_FRICTION_LOG_PACKAGES=1 to opt in during local troubleshooting.
+   */
+  static shouldLogPackageName(): boolean {
+    const raw = process.env.DEVGEN_FRICTION_LOG_PACKAGES?.trim().toLowerCase();
+    return raw === '1' || raw === 'true';
+  }
+
+  /**
    * Appends an operational friction or failure record atomically.
    * Completely non-fatal by construction: logging failures never crash the server.
    */
@@ -65,7 +92,15 @@ export class FrictionLogger {
         fs.mkdirSync(FrictionLogger.baseDir, { recursive: true });
       }
 
-      const line = JSON.stringify(entry) + '\n';
+      const logPackages = FrictionLogger.shouldLogPackageName();
+      const safeEntry: FrictionRecord = {
+        ...entry,
+        serial: FrictionLogger.pseudonymizeSerial(entry.serial),
+        targetPackage: logPackages ? entry.targetPackage : undefined,
+        details: entry.type === 'APP_CRASH' && !logPackages ? undefined : entry.details,
+      };
+
+      const line = JSON.stringify(safeEntry) + '\n';
       fs.appendFileSync(FrictionLogger.logFile, line, 'utf-8');
 
       FrictionLogger.pruneIfNeeded();

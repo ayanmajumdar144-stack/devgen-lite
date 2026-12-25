@@ -1,4 +1,5 @@
 import { AdbBridge } from './adb-bridge.js';
+import { FrictionLogger } from '../mcp/friction-logger.js';
 import type { AnomalyAlert } from '../types/observation.js';
 
 /** Reports package-scoped Android OS crash and ANR evidence from logcat, announcing each incident once per device. */
@@ -34,8 +35,9 @@ export class SubconsciousAnomalyRadar {
         details: incident,
       };
     } catch (error) {
+      const deviceTag = FrictionLogger.pseudonymizeSerial(serial) ?? 'unknown';
       console.error(
-        `[DevGen Lite Anomaly] Failed to read crash telemetry for serial "${serial}":`,
+        `[DevGen Lite Anomaly] Failed to read crash telemetry for ${deviceTag}:`,
         error instanceof Error ? error.message : String(error)
       );
       return null;

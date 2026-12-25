@@ -1532,3 +1532,85 @@ test('P0 regression: text input never leaks expected or actual sentinels in seri
   assertNoSentinels(finalJournal, 'entire friction.jsonl');
 });
 
+test('P1 privacy: friction logs pseudonymize device serials and omit package/crash details by default', async (t) => {
+  const RAW_SERIAL = 'RAW_DEVICE_SERIAL_XYZ987';
+  const OTHER_SERIAL = 'RAW_DEVICE_SERIAL_OTHER';
+  const PKG = 'com.private.banking.app';
+  const CRASH_DETAIL = `FATAL EXCEPTION: main\nProcess: ${PKG}, PID: 1234\njava.lang.IllegalStateException: crash`;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-p1-privacy-'));
+  const prevEnv = process.env.DEVGEN_FRICTION_LOG_PACKAGES;
+  delete process.env.DEVGEN_FRICTION_LOG_PACKAGES;
+  FrictionLogger.setBaseDir(root);
+  t.after(() => {
+    if (prevEnv === undefined) delete process.env.DEVGEN_FRICTION_LOG_PACKAGES;
+    else process.env.DEVGEN_FRICTION_LOG_PACKAGES = prevEnv;
+    FrictionLogger.setBaseDir(path.resolve('.devgen', 'logs'));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  // Stable hashing & idempotency
+  const hashA1 = FrictionLogger.pseudonymizeSerial(RAW_SERIAL);
+  const hashA2 = FrictionLogger.pseudonymizeSerial(RAW_SERIAL);
+  const hashB = FrictionLogger.pseudonymizeSerial(OTHER_SERIAL);
+  assert.ok(hashA1 && /^device:[0-9a-f]{12}$/.test(hashA1));
+  assert.equal(hashA1, hashA2);
+  assert.notEqual(hashA1, hashB);
+  assert.equal(FrictionLogger.pseudonymizeSerial(hashA1), hashA1);
+  assert.ok(!hashA1.includes(RAW_SERIAL));
+
+  // Default: raw serial hashed, targetPackage & APP_CRASH details omitted
+  FrictionLogger.record({
+    timestamp: new Date().toISOString(),
+    toolName: 'gesture_crash_watchdog',
+    errorMessage: 'Application Fatal Crash or ANR detected in Android OS telemetry!',
+    type: 'APP_CRASH',
+    targetPackage: PKG,
+    serial: RAW_SERIAL,
+    details: CRASH_DETAIL,
+  });
+
+  const defaultLine = fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8').trim();
+  assert.ok(!defaultLine.includes(RAW_SERIAL), 'raw serial must not be persisted');
+  assert.ok(!defaultLine.includes(PKG), 'targetPackage must not be persisted by default');
+  assert.ok(!defaultLine.includes('FATAL EXCEPTION'), 'APP_CRASH details must not be persisted by default');
+  const parsedDefault = JSON.parse(defaultLine) as Record<string, unknown>;
+  assert.equal(parsedDefault.serial, hashA1);
+  assert.equal(parsedDefault.targetPackage, undefined);
+  assert.equal(parsedDefault.details, undefined);
+
+  // Opt-in: DEVGEN_FRICTION_LOG_PACKAGES=1 allows package + crash details, while serial stays hashed
+  process.env.DEVGEN_FRICTION_LOG_PACKAGES = '1';
+  FrictionLogger.record({
+    timestamp: new Date().toISOString(),
+    toolName: 'gesture_crash_watchdog',
+    errorMessage: 'Application Fatal Crash or ANR detected in Android OS telemetry!',
+    type: 'APP_CRASH',
+    targetPackage: PKG,
+    serial: RAW_SERIAL,
+    details: CRASH_DETAIL,
+  });
+  const lines = fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8').trim().split('\n');
+  assert.equal(lines.length, 2);
+  const parsedOptIn = JSON.parse(lines[1]) as Record<string, unknown>;
+  assert.equal(parsedOptIn.serial, hashA1);
+  assert.equal(parsedOptIn.targetPackage, PKG);
+  assert.equal(parsedOptIn.details, CRASH_DETAIL);
+
+  // Crash radar stderr must not log raw serial on failure
+  const stderrLines: string[] = [];
+  const origConsoleError = console.error;
+  console.error = (...args: unknown[]) => { stderrLines.push(args.map(String).join(' ')); };
+  try {
+    const failingBridge = {
+      executeShell: async () => { throw new Error('logcat unavailable'); },
+    } as unknown as AdbBridge;
+    const alert = await SubconsciousAnomalyRadar.inspectCrash(failingBridge, RAW_SERIAL, PKG);
+    assert.equal(alert, null);
+  } finally {
+    console.error = origConsoleError;
+  }
+  const combinedStderr = stderrLines.join('\n');
+  assert.ok(!combinedStderr.includes(RAW_SERIAL), 'crash radar stderr must not contain raw serial');
+  assert.ok(combinedStderr.includes(hashA1), 'crash radar stderr should include pseudonymized device tag');
+});
+
