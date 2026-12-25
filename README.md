@@ -52,7 +52,7 @@ flowchart LR
 ```
 
 - **Stateless execution:** No persistent app topology cache, operational modes, or disk-backed route graph. Calls targeting the same device `serial` execute strictly FIFO to prevent touch interleaving; distinct serials execute in parallel.
-- **On-device helpers:** Three single-class `.dex` helpers (`devgen.DevGenClip`, `devgen.DevGenInspect`, `devgen.DevGenPinch`) are deployed to `/data/local/tmp/` with exact byte-size verification and run via `app_process` under shell UID (2000).
+- **On-device helpers:** Three single-class `.dex` helpers (`devgen.DevGenClip`, `devgen.DevGenInspect`, `devgen.DevGenPinch`) are deployed to `/data/local/tmp/` with read-only permissions (`chmod 444`) and SHA-256 verification via `sha256sum` (falling back to strict `wc -c` byte-size verification only when `sha256sum` is unavailable), and run via `app_process` under shell UID (2000).
 - See [ARCHITECTURE.md](ARCHITECTURE.md) for the full sequence diagram, module responsibilities, error handling, and security boundaries.
 
 ---
@@ -229,7 +229,7 @@ The default device harness (`npm run test-mcp`) uses a reviewed no-touch request
 
 - **`device unauthorized` / no devices found:** Enable USB debugging on the device, unlock the screen, accept the RSA fingerprint prompt, and verify `adb devices` shows `device`. Set `ADB_PATH` if `adb` is not on `PATH`.
 - **Multiple devices connected:** Pass `"serial": "<device-serial>"` explicitly on tool calls.
-- **Where are failure/latency logs stored?** Under `DEVGEN_FRICTION_LOG_DIR`, or `.devgen/logs/friction.jsonl` relative to the launcher's working directory (which may be your IDE/client directory unless `DEVGEN_FRICTION_LOG_DIR` is set). Entries record device serial, sanitized numeric/boolean args, and logcat crash excerpts (up to 4,000 characters). Delete the directory to clear logs.
+- **Where are failure/latency logs stored?** Under `DEVGEN_FRICTION_LOG_DIR`, or `.devgen/logs/friction.jsonl` relative to the launcher's working directory (which may be your IDE/client directory unless `DEVGEN_FRICTION_LOG_DIR` is set). Device serials are always pseudonymized (`device:<12-hex-sha256>`), request args retain only reviewed numeric/boolean metadata, and `targetPackage` plus `APP_CRASH` `details` are omitted by default. Persisting `targetPackage` and sanitized crash summaries requires `DEVGEN_FRICTION_LOG_PACKAGES=1`; persisting raw Logcat crash excerpts (up to 4,000 characters) requires **both** `DEVGEN_FRICTION_LOG_PACKAGES=1` and `DEVGEN_INCLUDE_RAW_CRASH_EXCERPT=1`. See [SECURITY.md](SECURITY.md) for privacy warnings. Delete the directory to clear logs.
 - **Why does `npm ci` warn about `esbuild` install script?** `esbuild` is a dev-only dependency pulled in by `tsx`. Its platform binary is installed via `optionalDependencies`, so blocking the `postinstall` script does not affect builds or tests.
 - **Wireless ADB feels slow:** Wireless hierarchy dumps can take ~0.5 s each; raise `DEVGEN_SLOW_TOOL_MS` if routine calls trigger latency-spike entries in the friction journal.
 - **Does DevGen Lite work as a published npm package?** It is currently designed for local build usage via `dist/mcp/index.js`; npm registry publishing has not been configured or validated.

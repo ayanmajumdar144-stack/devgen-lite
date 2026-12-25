@@ -12,7 +12,25 @@ const SHA256SUM_LINE_REGEX = /^([0-9a-fA-F]{64})\s+(\S+)$/;
 const MISSING_OR_CORRUPT_DEX_REGEX =
   /ClassNotFoundException|NoClassDefFoundError|DexException|failed to open dex|unable to find class|no such file or directory|cannot open|bad dex|invalid dex|corrupt/i;
 
+/** Detects helper error banners, fatal signals, or Java exception lines that invalidate a success token on another line. */
+const HELPER_ERROR_MARKER_REGEX =
+  /(?:DEVGEN_[A-Z0-9_]*ERR(?:OR)?|DevGen[A-Za-z]+:\s+[^\r\n]*\b(?:not\s+found|failed|error|exception|invalid|denied|unsupported|missing|cannot|unable)\b|Usage:\s*DevGen[A-Za-z]+|\b(?:[a-z][a-z0-9_]*\.)+[A-Z][A-Za-z0-9_$]*(?:Exception|Error|Throwable)\b|\b[A-Za-z0-9_$]*(?:Exception|Error):|^\s*at\s+[A-Za-z0-9_.$<>]+\(|\bCaused\s+by:|\bFATAL\s+EXCEPTION\b|\bException\s+in\s+thread\b|\bSegmentation\s+fault\b|^\s*Aborted(?:\s*\(core\s+dumped\))?\s*$|^\s*Killed\s*$|\bFAILED:)/m;
+
 export type DexVerificationMode = 'sha256' | 'size_fallback';
+export type DexDeploymentErrorCode = 'DEX_INTEGRITY_FAILED';
+
+/** Typed, content-free error thrown when deployed DEX integrity verification fails. */
+export class DexDeploymentError extends Error {
+  readonly code: DexDeploymentErrorCode;
+  readonly reason: string;
+
+  constructor(code: DexDeploymentErrorCode, reason: string, message: string) {
+    super(message);
+    this.name = 'DexDeploymentError';
+    this.code = code;
+    this.reason = reason;
+  }
+}
 
 /** On-device deployment target for one precompiled helper DEX shipped inside this package. */
 interface DexDeployment {
@@ -58,6 +76,19 @@ export class DexDeployer {
     return MISSING_OR_CORRUPT_DEX_REGEX.test(outputOrMessage);
   }
 
+  /** Returns true when output contains a helper error marker or Java exception line. */
+  static hasHelperErrorMarker(output: string): boolean {
+    return HELPER_ERROR_MARKER_REGEX.test(output);
+  }
+
+  /** Returns true only when no helper error marker is present and an exact trimmed line matches `token`. */
+  static hasExactOutputLine(output: string, token: string): boolean {
+    if (HELPER_ERROR_MARKER_REGEX.test(output)) {
+      return false;
+    }
+    return output.split(/\r?\n/).some((line) => line.trim() === token);
+  }
+
   /** Returns how the currently cached DEX was verified for `serial`, if deployed. */
   getVerificationMode(serial: string): DexVerificationMode | undefined {
     return this.verificationModeBySerial.get(serial);
@@ -98,7 +129,9 @@ export class DexDeployer {
           await bridge.executeShell(serial, `rm -f ${this.deployment.remotePath}`).catch(() => '');
           this.clearDeploymentCache(serial);
           const deviceTag = FrictionLogger.pseudonymizeSerial(serial) ?? 'unknown';
-          throw new Error(
+          throw new DexDeploymentError(
+            'DEX_INTEGRITY_FAILED',
+            postCheck.reason,
             `DEX deployment integrity verification failed for ${this.deployment.remotePath} on ${deviceTag} (${postCheck.reason})`
           );
         }

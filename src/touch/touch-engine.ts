@@ -25,7 +25,7 @@ import {
   prepareAdbTextInput,
   escapeLineForAdb,
 } from './input-sanitizer.js';
-import { ClipboardHelper } from './clipboard-helper.js';
+import { ClipboardHelper, ClipboardHelperError } from './clipboard-helper.js';
 import { PinchHelper } from './pinch-helper.js';
 import { UiNodeFinder } from './ui-node-finder.js';
 
@@ -610,8 +610,13 @@ export class TouchEngine {
       let setOk = false;
       try {
         setOk = await ClipboardHelper.setClipboard(this.bridge, normalizedText, activeSerial);
-      } catch {
-        setOk = false;
+      } catch (err) {
+        if (err instanceof ClipboardHelperError) {
+          throw err;
+        }
+        throw new Error(
+          `Failed to inject text via clipboard: clipboard helper execution failed (${normalizedText.length} chars).`
+        );
       }
 
       if (setOk) {
