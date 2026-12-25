@@ -525,6 +525,44 @@ export class UiNodeFinder {
   }
 
   /**
+   * Masks non-empty `text` attributes (and matching `content-desc` mirrors) on editable or
+   * focused text-entry nodes so hierarchy snapshots and post-input summaries cannot expose
+   * user-entered or field-resident sensitive strings.
+   */
+  static redactInputFieldText(xml: string, replacement: string = '[REDACTED]'): string {
+    if (!xml) return xml;
+    const readAttr = (attrs: string, name: string): string | undefined => {
+      const m = new RegExp(`\\b${name}="([^"]*)"`).exec(attrs);
+      return m ? m[1] : undefined;
+    };
+    const isModernFocusedText = (attrs: string): boolean => {
+      if (readAttr(attrs, 'focused') !== 'true') return false;
+      const cls = readAttr(attrs, 'class') || '';
+      return (
+        !/(Button|Image|CheckBox|Switch|RadioButton|SeekBar|ProgressBar|ScrollView|RecyclerView|ListView)/i.test(cls) &&
+        /(View|TextView)$/i.test(cls)
+      );
+    };
+
+    return xml.replace(/<node\b([^>]*?)(\s*\/?>)/g, (full, attrs: string, close: string) => {
+      const cls = readAttr(attrs, 'class') || '';
+      const isPassword = readAttr(attrs, 'password') === 'true';
+      const isSensitiveNode = isPassword || TEXT_INPUT_CLASS_REGEX.test(cls) || isModernFocusedText(attrs);
+      if (!isSensitiveNode) return full;
+
+      const textVal = readAttr(attrs, 'text');
+      if (!textVal) return full;
+
+      let updated = attrs.replace(/\btext="[^"]*"/, `text="${replacement}"`);
+      const descVal = readAttr(attrs, 'content-desc');
+      if (descVal && descVal === textVal) {
+        updated = updated.replace(/\bcontent-desc="[^"]*"/, `content-desc="${replacement}"`);
+      }
+      return `<node${updated}${close}`;
+    });
+  }
+
+  /**
    * Locates the text field that currently owns input focus, letting destructive actions such as
    * clearing size themselves against the live field content instead of guessing a keystroke count.
    * Supports standard Android EditTexts, password inputs, and Compose/Flutter/WebView text nodes.

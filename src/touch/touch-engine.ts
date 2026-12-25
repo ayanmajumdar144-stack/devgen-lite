@@ -619,7 +619,7 @@ export class TouchEngine {
         injectedViaClipboard = true;
       } else {
         throw new Error(
-          `Failed to inject text via clipboard: devgen-lite-clip helper could not set device clipboard for "${normalizedText}".`
+          `Failed to inject text via clipboard: devgen-lite-clip helper could not set device clipboard (${normalizedText.length} chars).`
         );
       }
     } else {
@@ -637,7 +637,12 @@ export class TouchEngine {
       try {
         const xml = await this.bridge.dumpUiHierarchy(activeSerial, { forceFresh: true });
         if (xml.includes('<hierarchy')) {
-          verificationSnapshot = { serial: activeSerial, xml, timestamp: Date.now() };
+          verificationSnapshot = {
+            serial: activeSerial,
+            xml: UiNodeFinder.redactInputFieldText(xml),
+            timestamp: Date.now(),
+            redacted: true,
+          };
         }
         const focusedField = UiNodeFinder.findFocusedInput(xml, options.packageName);
         if (focusedField) {
@@ -669,14 +674,14 @@ export class TouchEngine {
             verificationNote = ' [Input observation: NORMALIZED_MATCH — letter/digit-only case-insensitive substring match; punctuation, spacing, exact fidelity and input delivery are unconfirmed]';
           } else if (trimmedExpected.length > 0) {
             throw new Error(
-              `Input verification failed: Expected focused field to contain "${trimmedExpected}", but field ${
-                actualText.length === 0 ? 'is empty' : `contains "${actualText}"`
-              }.`
+              actualText.length === 0
+                ? 'Input verification failed: Focused field was empty.'
+                : 'Input verification failed: Focused field content did not match.'
             );
           }
         } else if (trimmedExpected.length > 0) {
           throw new Error(
-            `Input verification failed: No focused input field was detected on active screen.`
+            'Input verification failed: No focused input field was detected.'
           );
         }
       } catch (err) {
@@ -701,16 +706,20 @@ export class TouchEngine {
     }
 
     const durationMs = Date.now() - start;
+    const charLabel = `${normalizedText.length} char${normalizedText.length === 1 ? '' : 's'}`;
     const details = injectedViaClipboard
-      ? `Injected Unicode text "${normalizedText}" via clipboard paste in ${durationMs}ms (keyboard layout preserved)${verificationNote}`
-      : `Typed "${normalizedText}" in ${durationMs}ms${verificationNote}`;
+      ? `Injected Unicode text (${charLabel}) via clipboard paste in ${durationMs}ms (keyboard layout preserved)${verificationNote}`
+      : `Typed ${charLabel} in ${durationMs}ms${verificationNote}`;
 
     return {
       success: true,
       action: 'type',
       ...(verificationSnapshot ? { verificationSnapshot } : {}),
       durationMs,
-      target: { text: normalizedText },
+      target: {
+        length: normalizedText.length,
+        method: injectedViaClipboard ? 'clipboard' : 'typed',
+      },
       details,
     };
   }

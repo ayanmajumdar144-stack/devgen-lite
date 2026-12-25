@@ -15,6 +15,7 @@ import { assertTestRequestAllowed, OBSERVATION_TOOLS } from './mcp-test-policy.j
 import { INTERACTION_SMOKE_REQUESTS, OBSERVATION_SMOKE_REQUESTS } from './mcp-smoke-plan.js';
 import { FrictionLogger } from '../mcp/friction-logger.js';
 import { TouchEngine } from '../touch/touch-engine.js';
+import { ClipboardHelper } from '../touch/clipboard-helper.js';
 import { DexDeployer } from '../touch/dex-deployer.js';
 import { SubconsciousAnomalyRadar } from '../device/crash-radar.js';
 import type { ServerContext } from '../mcp/handlers/handler-context.js';
@@ -765,13 +766,15 @@ for (const dismissKeyboard of [false, true]) {
       resolveTargetPackage: () => 'com.example.input',
       readInteractionSource: async () => ({ xml: 'before-input' }),
       invalidateSettledFreshness: () => {},
-      observeContactOutcome: async (_serial: string, options: { baselineXml?: string; initialSnapshot?: { serial: string; xml: string; timestamp: number } }) => {
+      observeContactOutcome: async (_serial: string, options: { baselineXml?: string; initialSnapshot?: { serial: string; xml: string; timestamp: number; redacted?: boolean } }) => {
         observations++;
         assert.equal(options.baselineXml, 'before-input');
         if (dismissKeyboard) {
           assert.equal(options.initialSnapshot, undefined);
         } else {
-          assert.equal(options.initialSnapshot?.xml, xml);
+          assert.equal(options.initialSnapshot?.redacted, true);
+          assert.match(options.initialSnapshot?.xml ?? '', /text="\[REDACTED\]"/);
+          assert.doesNotMatch(options.initialSnapshot?.xml ?? '', /hello/);
           assert.equal(options.initialSnapshot?.serial, 'snapshot-device');
           assert.ok(Date.now() - options.initialSnapshot!.timestamp < 750);
         }
@@ -1285,5 +1288,247 @@ test('DexDeployer enforces exact size verification and rejects truncated deploym
   } as unknown as AdbBridge;
 
   await assert.doesNotReject(deployer.ensureDeployed(validBridge, 'device-valid'));
+});
+
+test('P0 regression: text input never leaks expected or actual sentinels in serialized MCP responses, snapshots, or friction.jsonl', async (t) => {
+  const EXPECTED = 'SENSITIVE_EXPECTED_OTP_839271';
+  const ACTUAL = 'SENSITIVE_ACTUAL_MESSAGE_927184';
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-p0-privacy-'));
+  FrictionLogger.setBaseDir(root);
+  t.after(() => {
+    FrictionLogger.setBaseDir(path.resolve('.devgen', 'logs'));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const makeMcpHarness = async (options: {
+    xml: string;
+    executeShell?: (serial: string, cmd: string) => Promise<string>;
+    postXml?: string;
+    packageName?: string;
+  }) => {
+    const pkg = options.packageName ?? 'com.example.otp';
+    const server = new Server({ name: 'p0-privacy-test', version: '1.0.0' }, { capabilities: { tools: {}, prompts: {} } });
+    const client = new Client({ name: 'p0-privacy-client', version: '1.0.0' });
+    const bridge = {
+      resolveActiveSerial: async () => 'mock-p0-serial',
+      invalidateHierarchyCache: () => {},
+      executeShell: options.executeShell ?? (async () => ''),
+      dumpUiHierarchy: async () => options.xml,
+      dismissKeyboard: async () => ({ status: 'dismissed' as const, backKeyDispatched: true }),
+      readScreenContext: async () => ({
+        xml: options.postXml ?? options.xml,
+        treePackage: pkg,
+        foregroundPackage: pkg,
+        foregroundActivity: 'MainActivity',
+        consistent: true,
+        settled: true,
+        settleLatencyMs: 20,
+        settleEvidence: 'CONSECUTIVE_DUMPS_AGREED' as const,
+      }),
+      getFocusedApp: async () => ({ packageName: pkg, activityName: 'MainActivity' }),
+    } as unknown as AdbBridge;
+    const touchEngine = new TouchEngine(bridge);
+    const application = Object.create(DevGenLiteMcpServer.prototype) as { registerHandlers(): void };
+    Object.assign(application, {
+      server,
+      bridge,
+      touchEngine,
+    });
+    application.registerHandlers();
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    return {
+      client,
+      touchEngine,
+      close: async () => {
+        await client.close();
+        await server.close();
+      },
+    };
+  };
+
+  const assertNoSentinels = (serialized: string, label: string) => {
+    assert.ok(!serialized.includes(EXPECTED), `${label} must not contain expected sentinel`);
+    assert.ok(!serialized.includes(ACTUAL), `${label} must not contain actual sentinel`);
+  };
+
+  // 1. Successful text input (normal verification) + 6. safe diagnostic metadata + 7. post-input nextElementsSummary
+  {
+    const xml = `<hierarchy><node package="com.example.otp" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]"><node package="com.example.otp" class="android.widget.EditText" focused="true" resource-id="com.example.otp:id/otp_input" text="${EXPECTED}" content-desc="${EXPECTED}" bounds="[0,0][200,80]"/><node package="com.example.otp" class="android.widget.Button" clickable="true" text="Verify" bounds="[0,100][200,180]"/></node></hierarchy>`;
+    const h = await makeMcpHarness({ xml, postXml: xml });
+    try {
+      const res = await h.client.callTool({
+        name: 'devgen_lite_dispatch_gesture',
+        arguments: { action: 'text', text: EXPECTED, targetPackage: 'com.example.otp', dismissKeyboard: false, verifyDelivery: true },
+      });
+      const serialized = JSON.stringify(res);
+      assert.equal(res.isError, undefined);
+      assertNoSentinels(serialized, 'successful input MCP response');
+      assert.match(serialized, /EXACT_MATCH/);
+      assert.match(serialized, /"characterCount":29/);
+      assert.match(serialized, /"dispatchMethod":"typed"/);
+      assert.match(serialized, /"verificationPerformed":true/);
+      assert.match(serialized, /Verify/);
+    } finally {
+      await h.close();
+    }
+  }
+
+  // 2, 3, 4, 5. Verification mismatch must not expose expected OR actual sentinel in MCP error OR friction.jsonl
+  {
+    const mismatchXml = `<hierarchy><node package="com.example.otp" class="android.widget.EditText" focused="true" text="${ACTUAL}" bounds="[0,0][200,80]"/></hierarchy>`;
+    const h = await makeMcpHarness({ xml: mismatchXml });
+    try {
+      const res = await h.client.callTool({
+        name: 'devgen_lite_dispatch_gesture',
+        arguments: { action: 'text', text: EXPECTED, targetPackage: 'com.example.otp', dismissKeyboard: false },
+      });
+      const serialized = JSON.stringify(res);
+      assert.equal(res.isError, true);
+      assertNoSentinels(serialized, 'mismatch MCP error response');
+      assert.match(serialized, /Input verification failed: Focused field content did not match\./);
+      const journal = fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8');
+      assertNoSentinels(journal, 'friction.jsonl after mismatch');
+      assert.match(journal, /Focused field content did not match\./);
+    } finally {
+      await h.close();
+    }
+  }
+
+  // 2b. Empty focused field mismatch
+  {
+    const emptyXml = '<hierarchy><node package="com.example.otp" class="android.widget.EditText" focused="true" text="" bounds="[0,0][200,80]"/></hierarchy>';
+    const h = await makeMcpHarness({ xml: emptyXml });
+    try {
+      const res = await h.client.callTool({
+        name: 'devgen_lite_dispatch_gesture',
+        arguments: { action: 'text', text: EXPECTED, targetPackage: 'com.example.otp', dismissKeyboard: false },
+      });
+      const serialized = JSON.stringify(res);
+      assert.equal(res.isError, true);
+      assertNoSentinels(serialized, 'empty-field MCP error response');
+      assert.match(serialized, /Input verification failed: Focused field was empty\./);
+    } finally {
+      await h.close();
+    }
+  }
+
+  // 7. Direct verificationSnapshot redaction & redacted waitForScreenSettled convergence
+  {
+    const actualXml = `<hierarchy><node package="com.example.otp" class="android.widget.EditText" focused="true" text="${ACTUAL}" content-desc="${ACTUAL}" bounds="[0,0][200,80]"/></hierarchy>`;
+    const bridge = {
+      resolveActiveSerial: async () => 'snap-serial',
+      invalidateHierarchyCache: () => {},
+      executeShell: async () => '',
+      dumpUiHierarchy: async () => actualXml,
+    } as unknown as AdbBridge;
+    const directRes = await new TouchEngine(bridge).inputText(ACTUAL, {
+      dismissKeyboard: false,
+      packageName: 'com.example.otp',
+    });
+    assertNoSentinels(JSON.stringify(directRes), 'direct TouchEngine.inputText result');
+    assert.equal(directRes.verificationSnapshot?.redacted, true);
+    assert.match(directRes.verificationSnapshot?.xml ?? '', /text="\[REDACTED\]"/);
+    assert.deepEqual(directRes.target, { length: ACTUAL.length, method: 'typed' });
+
+    const settleBridge = new AdbBridge();
+    let reads = 0;
+    settleBridge.dumpUiHierarchy = async () => { reads++; return actualXml; };
+    const settled = await settleBridge.waitForScreenSettled(
+      'snap-serial',
+      '<hierarchy><node package="com.example.otp" class="android.widget.EditText" focused="true" text="" bounds="[0,0][200,80]"/></hierarchy>',
+      500,
+      directRes.verificationSnapshot
+    );
+    assert.equal(settled.settled, true);
+    assert.equal(settled.transitionOccurred, true);
+    assert.equal(settled.settleEvidence, 'CONSECUTIVE_DUMPS_AGREED');
+    assert.equal(reads, 1);
+  }
+
+  // 8. Unicode & multiline behavior (clipboard success + clipboard failure without leaking sentinel)
+  {
+    const unicodePayload = `বাংলা ${EXPECTED}\nline2`;
+    const xml = `<hierarchy><node package="com.example.otp" class="android.widget.EditText" focused="true" text="${unicodePayload.replace(/\n/g, '&#10;')}" bounds="[0,0][200,80]"/></hierarchy>`;
+    ClipboardHelper.clearDeploymentCache('mock-p0-serial');
+    let clipboardOk = true;
+    const origSetClipboard = ClipboardHelper.setClipboard;
+    ClipboardHelper.setClipboard = async () => clipboardOk;
+    try {
+      const okHarness = await makeMcpHarness({ xml });
+      try {
+        const okRes = await okHarness.client.callTool({
+          name: 'devgen_lite_dispatch_gesture',
+          arguments: { action: 'text', text: unicodePayload, targetPackage: 'com.example.otp', dismissKeyboard: false },
+        });
+        const serialized = JSON.stringify(okRes);
+        assert.equal(okRes.isError, undefined, serialized);
+        assertNoSentinels(serialized, 'unicode clipboard success response');
+        assert.match(serialized, /"dispatchMethod":"clipboard"/);
+        assert.match(serialized, /EXACT_MATCH/);
+      } finally {
+        await okHarness.close();
+      }
+
+      clipboardOk = false;
+      const failHarness = await makeMcpHarness({ xml });
+      try {
+        const failRes = await failHarness.client.callTool({
+          name: 'devgen_lite_dispatch_gesture',
+          arguments: { action: 'text', text: unicodePayload, targetPackage: 'com.example.otp', dismissKeyboard: false },
+        });
+        const serialized = JSON.stringify(failRes);
+        assert.equal(failRes.isError, true);
+        assertNoSentinels(serialized, 'unicode clipboard failure response');
+        assert.match(serialized, /could not set device clipboard/);
+      } finally {
+        await failHarness.close();
+      }
+    } finally {
+      ClipboardHelper.setClipboard = origSetClipboard;
+    }
+  }
+
+  // 9. Password-field verification stays safely unverifiable and leak-free
+  {
+    const pwXml = `<hierarchy><node package="com.example.otp" class="android.widget.EditText" focused="true" password="true" text="${ACTUAL}" bounds="[0,0][200,80]"/></hierarchy>`;
+    const h = await makeMcpHarness({ xml: pwXml });
+    try {
+      const res = await h.client.callTool({
+        name: 'devgen_lite_dispatch_gesture',
+        arguments: { action: 'text', text: EXPECTED, targetPackage: 'com.example.otp', dismissKeyboard: false },
+      });
+      const serialized = JSON.stringify(res);
+      assert.equal(res.isError, undefined);
+      assertNoSentinels(serialized, 'password field MCP response');
+      assert.match(serialized, /MASKED_UNVERIFIABLE/);
+    } finally {
+      await h.close();
+    }
+  }
+
+  // 10. Fast-path (verifyDelivery: false) never leaks sentinels
+  {
+    const fastXml = `<hierarchy><node package="com.example.otp" class="android.widget.EditText" focused="true" text="${ACTUAL}" bounds="[0,0][200,80]"/></hierarchy>`;
+    const h = await makeMcpHarness({ xml: fastXml, postXml: fastXml });
+    try {
+      const res = await h.client.callTool({
+        name: 'devgen_lite_dispatch_gesture',
+        arguments: { action: 'text', text: EXPECTED, targetPackage: 'com.example.otp', verifyDelivery: false, dismissKeyboard: false },
+      });
+      const serialized = JSON.stringify(res);
+      assert.equal(res.isError, undefined);
+      assertNoSentinels(serialized, 'fast-path MCP response');
+      assert.match(serialized, /"verificationPerformed":false/);
+      assert.match(serialized, /FAST_PATH_DISPATCHED/);
+    } finally {
+      await h.close();
+    }
+  }
+
+  // Final check across entire friction.jsonl file
+  const finalJournal = fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8');
+  assertNoSentinels(finalJournal, 'entire friction.jsonl');
 });
 

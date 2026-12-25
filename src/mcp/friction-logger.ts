@@ -91,15 +91,24 @@ export class FrictionLogger {
     return Object.keys(sanitized).length > 0 ? sanitized : undefined;
   }
 
-  /** Removes request strings and their transport encodings from diagnostic errors. */
-  static sanitizeError(message: string, args: Record<string, unknown>): string {
+  /** Removes request strings, extra sensitive values, and their transport encodings from diagnostic errors. */
+  static sanitizeError(
+    message: string,
+    args: Record<string, unknown>,
+    extraSensitiveValues: readonly string[] = []
+  ): string {
     const values = new Set<string>();
+    const addVariants = (value: string): void => {
+      if (value.length === 0) return;
+      values.add(value);
+      values.add(JSON.stringify(value).slice(1, -1));
+      values.add(Buffer.from(value, 'utf8').toString('base64'));
+      values.add(encodeURIComponent(value));
+      values.add(value.replace(/ /g, '%s').replace(/'/g, "'\\''"));
+    };
     const visit = (value: unknown): void => {
-      if (typeof value === 'string' && value.length > 0) {
-        values.add(value);
-        values.add(JSON.stringify(value).slice(1, -1));
-        values.add(Buffer.from(value, 'utf8').toString('base64'));
-        values.add(value.replace(/ /g, '%s').replace(/'/g, "'\\''"));
+      if (typeof value === 'string') {
+        addVariants(value);
       } else if (Array.isArray(value)) {
         value.forEach(visit);
       } else if (value && typeof value === 'object') {
@@ -107,6 +116,7 @@ export class FrictionLogger {
       }
     };
     visit(args);
+    extraSensitiveValues.forEach(addVariants);
     const pattern = [...values].sort((a, b) => b.length - a.length)
       .map(value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
     return pattern ? message.replace(new RegExp(pattern, 'g'), '[REDACTED]') : message;
