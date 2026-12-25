@@ -1,87 +1,112 @@
+import crypto from 'node:crypto';
 import { AdbBridge } from '../device/adb-bridge.js';
+import { FrictionLogger } from '../mcp/friction-logger.js';
+
+/** Strict allowlist for on-device helper DEX paths to prevent unexpected shell interpolation. */
+const SAFE_DEX_REMOTE_PATH_REGEX = /^\/data\/local\/tmp\/[a-zA-Z0-9._-]+\.dex$/;
+
+/** Strict regex matching Android Toybox/GNU `sha256sum <path>` output lines. */
+const SHA256SUM_LINE_REGEX = /^([0-9a-fA-F]{64})\s+(\S+)$/;
+
+/** Detects execution failures indicating a missing, unreadable, or corrupt deployed DEX file. */
+const MISSING_OR_CORRUPT_DEX_REGEX =
+  /ClassNotFoundException|NoClassDefFoundError|DexException|failed to open dex|unable to find class|no such file or directory|cannot open|bad dex|invalid dex|corrupt/i;
+
+export type DexVerificationMode = 'sha256' | 'size_fallback';
 
 /** On-device deployment target for one precompiled helper DEX shipped inside this package. */
 interface DexDeployment {
-  /** Android path the DEX is written to; its trailing file name is what the on-device probe looks for. */
+  /** Android path the DEX is written to; must match `/data/local/tmp/<safe-name>.dex`. */
   remotePath: string;
   /** Base64 payload of the precompiled DEX. */
   base64: string;
 }
 
+type VerifyResult =
+  | { ok: true; mode: DexVerificationMode }
+  | { ok: false; mode?: DexVerificationMode; reason: string };
+
 /**
- * Deploys a precompiled helper DEX to a device once and remembers which devices already carry it.
+ * Deploys a precompiled helper DEX to a device once with read-only (`chmod 444`) permissions and
+ * remembers which devices already carry a verified copy.
  *
  * Thread-safe: concurrent calls for the same device wait for the first deployment instead of racing
- * it. A device is marked deployed only after an `ls -l` probe reports a file of exactly this
- * payload's byte size, so an interrupted or truncated deployment is retried on the next call. Both
- * the probed file name and size are derived from the payload, so neither can drift from what is
- * actually written.
+ * it. Prefers strict SHA-256 verification via `sha256sum`, falling back to strict `wc -c` byte-size
+ * verification only when `sha256sum` is genuinely unavailable on the device (and disclosing that
+ * degraded mode via stderr and `getVerificationMode`).
  */
 export class DexDeployer {
   private readonly deployedSerials = new Set<string>();
+  private readonly verificationModeBySerial = new Map<string, DexVerificationMode>();
   private readonly deploymentLocks = new Map<string, Promise<void>>();
   private readonly fileName: string;
   private readonly byteSize: number;
+  private readonly expectedSha256: string;
 
   constructor(private readonly deployment: DexDeployment) {
+    if (!SAFE_DEX_REMOTE_PATH_REGEX.test(deployment.remotePath)) {
+      throw new Error(`Invalid DEX deployment path: must match /data/local/tmp/<safe-name>.dex`);
+    }
     this.fileName = deployment.remotePath.split('/').pop() ?? '';
-    this.byteSize = Buffer.from(deployment.base64, 'base64').length;
+    const rawBytes = Buffer.from(deployment.base64, 'base64');
+    this.byteSize = rawBytes.length;
+    this.expectedSha256 = crypto.createHash('sha256').update(rawBytes).digest('hex');
   }
 
-  /** Ensures the DEX is present on the target device; concurrent calls share one deployment. */
+  /** Returns true when a shell output or error message indicates a missing or corrupt DEX file. */
+  static isMissingOrCorruptDexError(outputOrMessage: string): boolean {
+    return MISSING_OR_CORRUPT_DEX_REGEX.test(outputOrMessage);
+  }
+
+  /** Returns how the currently cached DEX was verified for `serial`, if deployed. */
+  getVerificationMode(serial: string): DexVerificationMode | undefined {
+    return this.verificationModeBySerial.get(serial);
+  }
+
+  /** Ensures the DEX is present and verified on the target device; concurrent calls share one deployment. */
   async ensureDeployed(bridge: AdbBridge, serial: string): Promise<void> {
-    // Fast path: already deployed
     if (this.deployedSerials.has(serial)) {
       return;
     }
 
-    // Check if deployment is in progress
     const existingLock = this.deploymentLocks.get(serial);
     if (existingLock) {
       return existingLock;
     }
 
-    // Create new deployment promise
     const deploymentPromise = (async () => {
       try {
-        // Double-check after acquiring lock
         if (this.deployedSerials.has(serial)) {
           return;
         }
 
-        const verifySize = async (): Promise<boolean> => {
-          try {
-            const check = await bridge.executeShell(serial, `ls -l ${this.deployment.remotePath} 2>/dev/null`);
-            if (!check.includes(this.fileName)) return false;
-            const tokens = check.trim().split(/\s+/);
-            return tokens.some((token) => /^\d+$/.test(token) && Number(token) === this.byteSize);
-          } catch {
-            return false;
-          }
-        };
-
-        // Check if already deployed on device
-        if (await verifySize()) {
-          this.deployedSerials.add(serial);
+        // Check if a verified copy is already present on device
+        const existingCheck = await this.verifyRemote(bridge, serial);
+        if (existingCheck.ok) {
+          this.markVerified(serial, existingCheck.mode);
           return;
         }
 
-        // Deploy the DEX file
+        // Remove any existing read-only/corrupt file before recreating with chmod 444
         await bridge.executeShell(
           serial,
-          `echo '${this.deployment.base64}' | base64 -d > ${this.deployment.remotePath} && chmod 644 ${this.deployment.remotePath}`
+          `rm -f ${this.deployment.remotePath} && echo '${this.deployment.base64}' | base64 -d > ${this.deployment.remotePath} && chmod 444 ${this.deployment.remotePath}`
         );
 
-        // Verify deployment with ls -l probe before marking deployed
-        const verified = await verifySize();
-        if (!verified) {
+        const postCheck = await this.verifyRemote(bridge, serial);
+        if (!postCheck.ok) {
+          await bridge.executeShell(serial, `rm -f ${this.deployment.remotePath}`).catch(() => '');
+          this.clearDeploymentCache(serial);
+          const deviceTag = FrictionLogger.pseudonymizeSerial(serial) ?? 'unknown';
           throw new Error(
-            `DEX deployment size verification failed for ${this.deployment.remotePath} on device ${serial} (expected ${this.byteSize} bytes)`
+            `DEX deployment integrity verification failed for ${this.deployment.remotePath} on ${deviceTag} (${postCheck.reason})`
           );
         }
-        this.deployedSerials.add(serial);
+        this.markVerified(serial, postCheck.mode);
+      } catch (err) {
+        this.clearDeploymentCache(serial);
+        throw err;
       } finally {
-        // Always cleanup the lock
         this.deploymentLocks.delete(serial);
       }
     })();
@@ -90,12 +115,79 @@ export class DexDeployer {
     return deploymentPromise;
   }
 
+  private markVerified(serial: string, mode: DexVerificationMode): void {
+    this.deployedSerials.add(serial);
+    this.verificationModeBySerial.set(serial, mode);
+    if (mode === 'size_fallback') {
+      const deviceTag = FrictionLogger.pseudonymizeSerial(serial) ?? 'unknown';
+      console.error(
+        `[DevGen Lite DexDeployer] sha256sum unavailable on ${deviceTag}; verified ${this.fileName} by strict byte size only (not cryptographic integrity).`
+      );
+    }
+  }
+
+  private async verifyRemote(bridge: AdbBridge, serial: string): Promise<VerifyResult> {
+    // 1. Prefer strict SHA-256 verification via sha256sum
+    let shaOut = '';
+    let shaFailed = false;
+    try {
+      shaOut = await bridge.executeShell(serial, `sha256sum ${this.deployment.remotePath} 2>/dev/null`);
+    } catch {
+      shaFailed = true;
+    }
+
+    const shaLine = shaOut.trim().split(/\r?\n/)[0]?.trim() ?? '';
+    const shaMatch = SHA256SUM_LINE_REGEX.exec(shaLine);
+    if (shaMatch && shaMatch[2] === this.deployment.remotePath) {
+      if (shaMatch[1].toLowerCase() === this.expectedSha256) {
+        return { ok: true, mode: 'sha256' };
+      }
+      return { ok: false, mode: 'sha256', reason: 'sha256_mismatch' };
+    }
+
+    // Determine whether sha256sum is genuinely unavailable before considering size fallback
+    const shaToolAvailable = await this.hasSha256Sum(bridge, serial);
+    if (shaToolAvailable) {
+      return {
+        ok: false,
+        mode: 'sha256',
+        reason: shaFailed ? 'sha256_command_failed' : 'sha256_missing_or_malformed',
+      };
+    }
+
+    // 2. Degraded fallback: strict single-integer byte-size check via `wc -c < <path>`
+    try {
+      const sizeOut = await bridge.executeShell(serial, `wc -c < ${this.deployment.remotePath} 2>/dev/null`);
+      const trimmed = sizeOut.trim();
+      if (!/^\d+$/.test(trimmed)) {
+        return { ok: false, mode: 'size_fallback', reason: 'size_malformed' };
+      }
+      if (Number(trimmed) !== this.byteSize) {
+        return { ok: false, mode: 'size_fallback', reason: 'size_mismatch' };
+      }
+      return { ok: true, mode: 'size_fallback' };
+    } catch {
+      return { ok: false, mode: 'size_fallback', reason: 'size_command_failed' };
+    }
+  }
+
+  private async hasSha256Sum(bridge: AdbBridge, serial: string): Promise<boolean> {
+    try {
+      const out = await bridge.executeShell(serial, 'command -v sha256sum 2>/dev/null');
+      return out.trim().length > 0;
+    } catch {
+      return false;
+    }
+  }
+
   /** Forgets the deployment of one device, or of every device when no serial is given. */
   clearDeploymentCache(serial?: string): void {
     if (serial) {
       this.deployedSerials.delete(serial);
+      this.verificationModeBySerial.delete(serial);
     } else {
       this.deployedSerials.clear();
+      this.verificationModeBySerial.clear();
     }
   }
 }

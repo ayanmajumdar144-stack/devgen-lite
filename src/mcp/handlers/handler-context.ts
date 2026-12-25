@@ -275,10 +275,7 @@ export async function collectContactEvidence(
     let nextStateSummary = '';
     if (outcome.postContext?.xml && outcome.postContext.consistent && outcome.postContext.settled !== false) {
       const activePkg = outcome.postContext.foregroundPackage || targetPackage;
-      const summaryXml = options.redactInputValues
-        ? UiNodeFinder.redactInputFieldText(outcome.postContext.xml, '')
-        : outcome.postContext.xml;
-      const compact = UiNodeFinder.getCompactInspection(summaryXml, activePkg);
+      const compact = UiNodeFinder.getCompactInspection(outcome.postContext.xml, activePkg);
       const topClickables = compact.clickables.slice(0, 20).map((c, i) => {
         const id = c.resourceIdSuffix ? ` #${c.resourceIdSuffix}` : '';
         return `  ${i + 1}. "${c.label}" (${c.center.x}, ${c.center.y})${id}`;

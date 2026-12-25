@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import * as crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -16,6 +17,7 @@ import { INTERACTION_SMOKE_REQUESTS, OBSERVATION_SMOKE_REQUESTS } from './mcp-sm
 import { FrictionLogger } from '../mcp/friction-logger.js';
 import { TouchEngine } from '../touch/touch-engine.js';
 import { ClipboardHelper } from '../touch/clipboard-helper.js';
+import { InspectHelper } from '../touch/inspect-helper.js';
 import { DexDeployer } from '../touch/dex-deployer.js';
 import { SubconsciousAnomalyRadar } from '../device/crash-radar.js';
 import type { ServerContext } from '../mcp/handlers/handler-context.js';
@@ -824,8 +826,8 @@ for (const scenario of ['helper-success', 'helper-no-marker', 'helper-error'] as
       invalidateHierarchyCache: () => {},
       executeShell: async (_serial: string, command: string) => {
         commands.push(command);
-        if (command.includes('ls -l')) {
-          return '-rw-r--r-- 1 root root 4268 2026-01-01 00:00 devgen-lite-pinch.dex';
+        if (command.startsWith('sha256sum ')) {
+          return 'ecef011d7a31be8c27326b043163b0ab1707eb93cea9b5e34c3710a8f9650a3a  /data/local/tmp/devgen-lite-pinch.dex';
         }
         if (command.includes('app_process')) {
           if (scenario === 'helper-error') throw new Error('Helper unavailable');
@@ -1257,37 +1259,157 @@ test('serializeForDevice enforces FIFO concurrency per serial and runs distinct 
   assert.equal(server.getDeviceQueues().get('device-fault'), undefined, 'Idle device queues must be cleaned up from memory');
 });
 
-test('DexDeployer enforces exact size verification and rejects truncated deployments', async () => {
-  const payload = Buffer.from('test-dex-payload-content', 'utf8').toString('base64');
-  const expectedSize = Buffer.from(payload, 'base64').length;
-  const deployer = new DexDeployer({ remotePath: '/data/local/tmp/test.dex', base64: payload });
+test('DexDeployer enforces SHA-256 verification, chmod 444, strict size fallback, path validation, and cache isolation', async () => {
+  const rawContent = 'test-dex-payload-content';
+  const payload = Buffer.from(rawContent, 'utf8').toString('base64');
+  const expectedSize = Buffer.from(rawContent, 'utf8').length;
+  const expectedSha256 = crypto.createHash('sha256').update(rawContent, 'utf8').digest('hex');
+  const remotePath = '/data/local/tmp/test.dex';
 
-  // 1. Rejects deployment when size is truncated / mismatched
-  const truncatedBridge = {
-    executeShell: async (_serial: string, cmd: string) => {
-      if (cmd.includes('ls -l')) {
-        return '-rw-r--r-- 1 root root 10 2026-01-01 00:00 test.dex';
+  // 1. Invalid deployment paths rejected before any shell command
+  for (const bad of ['/tmp/evil.dex', '/data/local/tmp/a;id.dex', '/data/local/tmp/../x.dex', '/data/local/tmp/test.jar']) {
+    assert.throws(() => new DexDeployer({ remotePath: bad, base64: payload }), /Invalid DEX deployment path/);
+  }
+
+  // 2. Correct SHA-256 match (case-insensitive uppercase hex) with read-only chmod 444 deployment
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payload });
+    const cmds: string[] = [];
+    let deployed = false;
+    const bridge = {
+      executeShell: async (_serial: string, cmd: string) => {
+        cmds.push(cmd);
+        if (cmd.startsWith('sha256sum ')) {
+          return deployed ? `${expectedSha256.toUpperCase()}  ${remotePath}` : '';
+        }
+        if (cmd.startsWith('command -v sha256sum')) return '/system/bin/sha256sum';
+        if (cmd.startsWith('rm -f ') && cmd.includes('base64 -d')) {
+          deployed = true;
+          return '';
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+    await deployer.ensureDeployed(bridge, 'device-sha-ok');
+    assert.equal(deployer.getVerificationMode('device-sha-ok'), 'sha256');
+    assert.equal(deployer.getVerificationMode('device-other'), undefined, 'per-device isolation');
+    const writeCmd = cmds.find((c) => c.includes('base64 -d'));
+    assert.ok(writeCmd?.startsWith(`rm -f ${remotePath} && `), 'must unlink existing read-only file first');
+    assert.ok(writeCmd?.endsWith(`chmod 444 ${remotePath}`), 'must deploy with read-only chmod 444');
+
+    // Cached second call does not hit device again
+    const beforeCached = cmds.length;
+    await deployer.ensureDeployed(bridge, 'device-sha-ok');
+    assert.equal(cmds.length, beforeCached);
+  }
+
+  // 3. Equal-size corrupted DEX fails SHA-256 check, triggers redeploy, and cleans up on persistent mismatch (no base64 in error)
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payload });
+    const badHash = '0'.repeat(64);
+    const cmds: string[] = [];
+    const bridge = {
+      executeShell: async (_serial: string, cmd: string) => {
+        cmds.push(cmd);
+        if (cmd.startsWith('sha256sum ')) return `${badHash}  ${remotePath}`;
+        return '';
+      },
+    } as unknown as AdbBridge;
+    await assert.rejects(
+      deployer.ensureDeployed(bridge, 'device-corrupt'),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        return /sha256_mismatch/.test(msg) && !msg.includes(payload) && !msg.includes('device-corrupt');
       }
-      return '';
-    },
-  } as unknown as AdbBridge;
+    );
+    assert.equal(deployer.getVerificationMode('device-corrupt'), undefined, 'failed deploy must not cache');
+    assert.ok(cmds.some((c) => c === `rm -f ${remotePath}`), 'failed post-verify must remove corrupt file');
+  }
 
-  await assert.rejects(
-    deployer.ensureDeployed(truncatedBridge, 'device-truncated'),
-    /DEX deployment size verification failed/
-  );
+  // 4. Malformed sha256sum output rejected when sha256sum tool exists (does not silently fall back)
+  for (const badOut of [
+    `${expectedSha256}  /data/local/tmp/other.dex`,
+    `${expectedSha256.slice(0, 32)}  ${remotePath}`,
+    `prefix ${expectedSha256}  ${remotePath}`,
+  ]) {
+    const deployer = new DexDeployer({ remotePath, base64: payload });
+    const bridge = {
+      executeShell: async (_serial: string, cmd: string) => {
+        if (cmd.startsWith('sha256sum ')) return badOut;
+        if (cmd.startsWith('command -v sha256sum')) return '/system/bin/sha256sum';
+        return '';
+      },
+    } as unknown as AdbBridge;
+    await assert.rejects(deployer.ensureDeployed(bridge, 'device-malformed-sha'), /sha256_missing_or_malformed/);
+  }
 
-  // 2. Succeeds when size strictly matches expected byte size
-  const validBridge = {
-    executeShell: async (_serial: string, cmd: string) => {
-      if (cmd.includes('ls -l')) {
-        return `-rw-r--r-- 1 root root ${expectedSize} 2026-01-01 00:00 test.dex`;
-      }
-      return '';
-    },
-  } as unknown as AdbBridge;
+  // 5. Missing sha256sum uses strict wc -c fallback, discloses mode, and never leaks raw serial to stderr
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payload });
+    const rawSerial = 'RAW_FALLBACK_SERIAL_77';
+    const stderrLines: string[] = [];
+    const origErr = console.error;
+    console.error = (...args: unknown[]) => { stderrLines.push(args.map(String).join(' ')); };
+    try {
+      const bridge = {
+        executeShell: async (_serial: string, cmd: string) => {
+          if (cmd.startsWith('sha256sum ')) throw new Error('sha256sum: not found');
+          if (cmd.startsWith('command -v sha256sum')) return '';
+          if (cmd.startsWith('wc -c < ')) return `${expectedSize}\n`;
+          return '';
+        },
+      } as unknown as AdbBridge;
+      await deployer.ensureDeployed(bridge, rawSerial);
+      assert.equal(deployer.getVerificationMode(rawSerial), 'size_fallback');
+      assert.ok(stderrLines.some((l) => l.includes('not cryptographic integrity')));
+      assert.ok(!stderrLines.join('\n').includes(rawSerial));
+    } finally {
+      console.error = origErr;
+    }
+  }
 
-  await assert.doesNotReject(deployer.ensureDeployed(validBridge, 'device-valid'));
+  // 6. Malformed wc -c / ls -l style output rejected in size fallback
+  for (const badSizeOut of [`-rw-r--r-- 1 root root ${expectedSize} 2026-01-01 00:00 test.dex`, `${expectedSize} bytes`, '999']) {
+    const deployer = new DexDeployer({ remotePath, base64: payload });
+    const bridge = {
+      executeShell: async (_serial: string, cmd: string) => {
+        if (cmd.startsWith('sha256sum ')) throw new Error('sha256sum: not found');
+        if (cmd.startsWith('command -v sha256sum')) return '';
+        if (cmd.startsWith('wc -c < ')) return badSizeOut;
+        return '';
+      },
+    } as unknown as AdbBridge;
+    await assert.rejects(
+      deployer.ensureDeployed(bridge, 'device-bad-size'),
+      /size_malformed|size_mismatch/
+    );
+  }
+
+  // 7. Read-only redeployment recovers cleanly when existing DEX fails SHA-256
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payload });
+    let phase: 'stale' | 'fresh' = 'stale';
+    const bridge = {
+      executeShell: async (_serial: string, cmd: string) => {
+        if (cmd.startsWith('sha256sum ')) {
+          return `${phase === 'stale' ? 'f'.repeat(64) : expectedSha256}  ${remotePath}`;
+        }
+        if (cmd.startsWith('rm -f ') && cmd.includes('base64 -d') && cmd.includes('chmod 444')) {
+          phase = 'fresh';
+          return '';
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+    await deployer.ensureDeployed(bridge, 'device-redeploy');
+    assert.equal(phase, 'fresh');
+    assert.equal(deployer.getVerificationMode('device-redeploy'), 'sha256');
+  }
+
+  // 8. Cache invalidation helper detects missing/corrupt DEX execution errors
+  assert.equal(DexDeployer.isMissingOrCorruptDexError('java.lang.ClassNotFoundException: devgen.DevGenClip'), true);
+  assert.equal(DexDeployer.isMissingOrCorruptDexError('Failed to open dex file'), true);
+  assert.equal(DexDeployer.isMissingOrCorruptDexError('DEVGEN_CLIP_OK'), false);
 });
 
 test('P0 regression: text input never leaks expected or actual sentinels in serialized MCP responses, snapshots, or friction.jsonl', async (t) => {
@@ -1785,6 +1907,153 @@ test('Phase 4 review: redactInputFieldText handles quoted >, single quotes, esca
     const out = UiNodeFinder.redactInputFieldText(c.xml);
     assert.ok(!out.includes(c.forbidden), `${c.name}: must redact ${c.forbidden}`);
     assert.ok(out.includes(c.preserved), `${c.name}: must preserve ${c.preserved}`);
+  }
+});
+
+test('Phase 1 privacy: centralized redaction protects password and editable fields across inspect, wait, touch, errors, and temp cleanup', async (t) => {
+  const PW_TEXT = 'PHASE1_PW_SECRET_441209';
+  const PW_DESC = 'PHASE1_PW_DESC_559301';
+  const EDIT_TEXT = 'PHASE1_EDIT_SECRET_882104';
+  const PKG = 'com.example.phase1';
+  const screenXml = [
+    '<hierarchy>',
+    `<node package="${PKG}" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]">`,
+    `<node package="${PKG}" text="Account Header" class="android.widget.TextView" bounds="[0,0][1080,100]"/>`,
+    `<node text="${PW_TEXT}" content-desc="${PW_DESC}" password="true" resource-id="${PKG}:id/pw_field" class="android.widget.EditText" package="${PKG}" bounds="[0,120][1080,220]"/>`,
+    `<node class='android.widget.EditText' package='${PKG}' resource-id='${PKG}:id/email_input' text='${EDIT_TEXT}...' content-desc='${EDIT_TEXT}...' bounds='[0,240][1080,340]'/>`,
+    `<node package="${PKG}" class="android.widget.Button" clickable="true" text="Submit" resource-id="${PKG}:id/btn_submit" bounds="[0,400][1080,500]"/>`,
+    '</node></hierarchy>',
+  ].join('');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-phase1-privacy-'));
+  FrictionLogger.setBaseDir(root);
+  t.after(() => {
+    FrictionLogger.setBaseDir(path.resolve('.devgen', 'logs'));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const assertNoSecrets = (text: string, label: string) => {
+    assert.ok(!text.includes(PW_TEXT), `${label} must not contain password text sentinel`);
+    assert.ok(!text.includes(PW_DESC), `${label} must not contain password desc sentinel`);
+    assert.ok(!text.includes(EDIT_TEXT), `${label} must not contain editable field sentinel`);
+  };
+
+  // Password content-desc is redacted even when it differs from password text
+  const redactedXml = UiNodeFinder.redactInputFieldText(screenXml);
+  assertNoSecrets(redactedXml, 'redactInputFieldText');
+  assert.ok(redactedXml.includes('Account Header'));
+  assert.ok(redactedXml.includes('Submit'));
+
+  // Run real MCP tools over InMemoryTransport
+  const server = new Server({ name: 'phase1-privacy-test', version: '1.0.0' }, { capabilities: { tools: {}, prompts: {} } });
+  const client = new Client({ name: 'phase1-privacy-client', version: '1.0.0' });
+  const bridge = {
+    resolveActiveSerial: async () => 'phase1-serial',
+    invalidateHierarchyCache: () => {},
+    getResolution: async () => ({ width: 1080, height: 1920 }),
+    getDisplayRefreshRateInfo: async () => ({ rate: 60, isFallback: false }),
+    getKeyboardState: async () => ({ isKeyboardOpen: false, keyboardHeight: 0, occludedY: 1920 }),
+    executeShell: async () => '',
+    dumpUiHierarchy: async () => screenXml,
+    waitForScreenSettled: async () => ({
+      settledXml: screenXml,
+      settleLatencyMs: 25,
+      transitionOccurred: true,
+      settled: true,
+      settleEvidence: 'CONSECUTIVE_DUMPS_AGREED' as const,
+    }),
+    readScreenContext: async () => ({
+      xml: screenXml,
+      treePackage: PKG,
+      foregroundPackage: PKG,
+      foregroundActivity: 'LoginActivity',
+      consistent: true,
+      settled: true,
+      settleLatencyMs: 15,
+      settleEvidence: 'CONSECUTIVE_DUMPS_AGREED' as const,
+      hierarchyCapturedAt: Date.now(),
+    }),
+    getFocusedApp: async () => ({ packageName: PKG, activityName: 'LoginActivity' }),
+  } as unknown as AdbBridge;
+  const application = Object.create(DevGenLiteMcpServer.prototype) as { registerHandlers(): void };
+  Object.assign(application, { server, bridge, touchEngine: new TouchEngine(bridge) });
+  application.registerHandlers();
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  try {
+    // 1. devgen_lite_inspect_screen
+    const insp = await client.callTool({ name: 'devgen_lite_inspect_screen', arguments: { targetPackage: PKG, fresh: true } });
+    const inspJson = JSON.stringify(insp);
+    assertNoSecrets(inspJson, 'devgen_lite_inspect_screen');
+    assert.ok(inspJson.includes('Account Header'));
+    assert.ok(inspJson.includes('Submit'));
+    assert.ok(inspJson.includes('pw_field'));
+    assert.ok(inspJson.includes('email_input'));
+
+    // 2. devgen_lite_wait_for_change (empty -> filled screen delta)
+    bridge.dumpUiHierarchy = async () => `<hierarchy><node package="${PKG}" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]"/></hierarchy>`;
+    const wait = await client.callTool({ name: 'devgen_lite_wait_for_change', arguments: { maxWaitMs: 200 } });
+    assertNoSecrets(JSON.stringify(wait), 'devgen_lite_wait_for_change');
+    bridge.dumpUiHierarchy = async () => screenXml;
+
+    // 3. tap, swipe, flick nextElementsSummary
+    const tap = await client.callTool({ name: 'devgen_lite_dispatch_gesture', arguments: { action: 'tap', x: 100, y: 450, targetPackage: PKG } });
+    assertNoSecrets(JSON.stringify(tap), 'tap response');
+    const swipe = await client.callTool({ name: 'devgen_lite_dispatch_gesture', arguments: { action: 'swipe', x1: 100, y1: 1200, x2: 100, y2: 400, targetPackage: PKG } });
+    assertNoSecrets(JSON.stringify(swipe), 'swipe response');
+    const flick = await client.callTool({ name: 'devgen_lite_dispatch_gesture', arguments: { action: 'scroll_up', targetPackage: PKG } });
+    assertNoSecrets(JSON.stringify(flick), 'flick response');
+
+    // 4. element-not-found error (getScreenSummary) -> MCP error AND friction.jsonl
+    const notFound = await client.callTool({ name: 'devgen_lite_dispatch_gesture', arguments: { action: 'tap', targetLabel: 'DoesNotExist', targetPackage: PKG } });
+    assert.equal(notFound.isError, true);
+    assertNoSecrets(JSON.stringify(notFound), 'element-not-found error');
+    const journal = fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8');
+    assertNoSecrets(journal, 'friction.jsonl after element-not-found');
+  } finally {
+    await client.close();
+    await server.close();
+  }
+
+  // 5. Fallback temp XML cleanup on Attempt 1 success, Attempt 2 failure, and zero rm on fast path
+  {
+    const origDump = InspectHelper.dumpHierarchy;
+    try {
+      // Attempt 1 success
+      InspectHelper.dumpHierarchy = async () => undefined;
+      const cmds1: string[] = [];
+      const b1 = new AdbBridge();
+      b1.executeShell = async (_s, cmd) => {
+        cmds1.push(cmd);
+        return cmd.includes('uiautomator dump --compressed') ? '<hierarchy><node text="ok"/></hierarchy>' : '';
+      };
+      const xml1 = await b1.dumpUiHierarchy('clean-dev-1', { forceFresh: true });
+      assert.match(xml1, /<hierarchy/);
+      assert.ok(cmds1.some((c) => c === 'rm -f /data/local/tmp/devgen_dump_clean-dev-1.xml'), 'Attempt 1 success must clean up temp XML');
+
+      // Attempt 1 + Attempt 2 failure
+      const cmds2: string[] = [];
+      const b2 = new AdbBridge();
+      b2.executeShell = async (_s, cmd) => {
+        cmds2.push(cmd);
+        if (cmd.includes('uiautomator dump')) throw new Error('dump failed');
+        return '';
+      };
+      await assert.rejects(b2.dumpUiHierarchy('clean-dev-2', { forceFresh: true }), /dump failed/);
+      assert.ok(cmds2.some((c) => c === 'rm -f /data/local/tmp/devgen_dump_clean-dev-2.xml'), 'Attempt 2 failure must clean up temp XML');
+
+      // Fast path success does NOT invoke rm -f
+      InspectHelper.dumpHierarchy = async () => '<hierarchy><node text="fast"/></hierarchy>';
+      const cmds3: string[] = [];
+      const b3 = new AdbBridge();
+      b3.executeShell = async (_s, cmd) => { cmds3.push(cmd); return ''; };
+      const xml3 = await b3.dumpUiHierarchy('clean-dev-3', { forceFresh: true });
+      assert.match(xml3, /fast/);
+      assert.equal(cmds3.length, 0, 'Fast path must not emit temp cleanup command');
+    } finally {
+      InspectHelper.dumpHierarchy = origDump;
+    }
   }
 });
 

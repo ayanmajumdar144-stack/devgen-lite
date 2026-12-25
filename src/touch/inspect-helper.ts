@@ -31,7 +31,15 @@ export class InspectHelper {
         if (out && out.includes('<hierarchy')) {
           return out.slice(out.indexOf('<hierarchy')).trim();
         }
-      } catch {
+        if (out && DexDeployer.isMissingOrCorruptDexError(out)) {
+          deployer.clearDeploymentCache(serial);
+          return undefined;
+        }
+      } catch (err) {
+        if (err instanceof Error && DexDeployer.isMissingOrCorruptDexError(err.message)) {
+          deployer.clearDeploymentCache(serial);
+          return undefined;
+        }
         // Transient reflection, animation, or frame swap anomaly, retry fast path
       }
     }

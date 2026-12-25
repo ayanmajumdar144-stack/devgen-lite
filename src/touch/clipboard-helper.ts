@@ -27,9 +27,19 @@ export class ClipboardHelper {
 
     const b64Payload = Buffer.from(text, 'utf8').toString('base64');
     const cmd = `CLASSPATH=${REMOTE_CLIP_DEX_PATH} app_process /data/local/tmp devgen.DevGenClip '${b64Payload}'`;
-    const out = await bridge.executeShell(serial, cmd, undefined, true);
-
-    return out.includes('DEVGEN_CLIP_OK');
+    try {
+      const out = await bridge.executeShell(serial, cmd, undefined, true);
+      if (DexDeployer.isMissingOrCorruptDexError(out)) {
+        deployer.clearDeploymentCache(serial);
+        return false;
+      }
+      return out.includes('DEVGEN_CLIP_OK');
+    } catch (err) {
+      if (err instanceof Error && DexDeployer.isMissingOrCorruptDexError(err.message)) {
+        deployer.clearDeploymentCache(serial);
+      }
+      throw err;
+    }
   }
 
   /**

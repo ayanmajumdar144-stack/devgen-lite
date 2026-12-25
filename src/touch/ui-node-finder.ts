@@ -91,6 +91,42 @@ function isTextInputNode(node: UiNodeMatch): boolean {
   return node.password === true || TEXT_INPUT_CLASS_REGEX.test(node.className);
 }
 
+/** Whether a node is a modern Compose/Flutter/WebView focused text-entry node. */
+function isModernFocusedTextNode(node: UiNodeMatch): boolean {
+  return (
+    node.focused === true &&
+    !/(Button|Image|CheckBox|Switch|RadioButton|SeekBar|ProgressBar|ScrollView|RecyclerView|ListView)/i.test(
+      node.className
+    ) &&
+    /(View|TextView)$/i.test(node.className)
+  );
+}
+
+/** Whether a node may hold user-entered or password field text that must be redacted from outputs. */
+function isSensitiveTextNode(node: UiNodeMatch): boolean {
+  return isTextInputNode(node) || isModernFocusedTextNode(node);
+}
+
+/** Returns resource-id suffix (after `:id/`) or raw resourceId, trimmed. */
+function getResourceIdSuffix(resourceId?: string): string {
+  if (!resourceId) return '';
+  return (resourceId.split(':id/').pop() || resourceId).trim();
+}
+
+/** Returns a safe accessibility label for a node, suppressing password and editable field text. */
+function getSafeNodeLabel(node: UiNodeMatch): { label: string; explicitLabel: string; resIdSuffix: string } {
+  const resIdSuffix = getResourceIdSuffix(node.resourceId);
+  if (node.password === true) {
+    return { label: resIdSuffix || 'Password Field', explicitLabel: '', resIdSuffix };
+  }
+  if (isSensitiveTextNode(node)) {
+    const safeDesc = node.desc && node.desc !== node.text ? node.desc.trim() : '';
+    return { label: safeDesc || resIdSuffix || 'Text Field', explicitLabel: safeDesc, resIdSuffix };
+  }
+  const explicitLabel = (node.text || node.desc || '').trim();
+  return { label: explicitLabel || resIdSuffix || '', explicitLabel, resIdSuffix };
+}
+
 /** Finds explicit text or content-description from child nodes nested inside a container's bounds. */
 function findContainedLabel(container: UiNodeMatch, nodes: UiNodeMatch[]): string | undefined {
   const b = container.bounds;
@@ -162,12 +198,12 @@ export class UiNodeFinder {
     let checked = false;
     let password = false;
 
-    // Single linear pass over attribute="value" pairs
-    const attrRegex = /\b([a-zA-Z-]+)="([^"]*)"/g;
+    // Single linear pass over attribute="value" or attribute='value' pairs
+    const attrRegex = /\b([a-zA-Z-]+)=(?:"([^"]*)"|'([^']*)')/g;
     let m: RegExpExecArray | null;
     while ((m = attrRegex.exec(attrsStr)) !== null) {
       const name = m[1];
-      const val = m[2];
+      const val = m[2] !== undefined ? m[2] : m[3];
       switch (name) {
         case 'text':
           rawText = val;
@@ -246,7 +282,7 @@ export class UiNodeFinder {
       if (packageName && attrs.pkg && attrs.pkg !== packageName) continue;
 
       // Match negative bounds for partially off-screen or scrolled elements (e.g. [-20, -50][1440, 120])
-      const boundsMatch = attrsStr.match(/bounds="\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]"/);
+      const boundsMatch = attrsStr.match(/bounds=["']\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]["']/);
       if (!boundsMatch) continue;
 
       const left = parseInt(boundsMatch[1], 10);
@@ -525,9 +561,18 @@ export class UiNodeFinder {
   }
 
   /**
-   * Masks non-empty `text` attributes (and matching `content-desc` mirrors) on editable or
-   * focused text-entry nodes so hierarchy snapshots and post-input summaries cannot expose
-   * user-entered or field-resident sensitive strings.
+   * Returns a privacy-safe display label for any node: suppresses `text` (and matching
+   * `content-desc` mirrors) on editable/focused input nodes and suppresses both `text` and
+   * `content-desc` on `password="true"` nodes.
+   */
+  static getSafeDisplayLabel(node: UiNodeMatch): string {
+    return getSafeNodeLabel(node).label;
+  }
+
+  /**
+   * Masks non-empty `text` attributes on editable/focused text-entry nodes (and matching
+   * `content-desc` mirrors, or any non-empty `content-desc` on `password="true"` nodes) so
+   * hierarchy snapshots and summaries cannot expose user-entered or password strings.
    */
   static redactInputFieldText(xml: string, replacement: string = '[REDACTED]'): string {
     if (!xml) return xml;
@@ -552,12 +597,13 @@ export class UiNodeFinder {
       const isSensitiveNode = isPassword || TEXT_INPUT_CLASS_REGEX.test(cls) || isModernFocusedText(attrs);
       if (!isSensitiveNode) return full;
 
+      let updated = attrs;
       const textAttr = readAttr(attrs, 'text');
-      if (!textAttr || !textAttr.value) return full;
-
-      let updated = attrs.replace(/\btext=("[^"]*"|'[^']*')/, `text=${textAttr.quote}${replacement}${textAttr.quote}`);
+      if (textAttr && textAttr.value) {
+        updated = updated.replace(/\btext=("[^"]*"|'[^']*')/, `text=${textAttr.quote}${replacement}${textAttr.quote}`);
+      }
       const descAttr = readAttr(attrs, 'content-desc');
-      if (descAttr && descAttr.value && descAttr.value === textAttr.value) {
+      if (descAttr && descAttr.value && (isPassword || (textAttr?.value && descAttr.value === textAttr.value))) {
         updated = updated.replace(
           /\bcontent-desc=("[^"]*"|'[^']*')/,
           `content-desc=${descAttr.quote}${replacement}${descAttr.quote}`
@@ -589,14 +635,7 @@ export class UiNodeFinder {
 
     // 2. Modern framework match (Jetpack Compose, Flutter, WebView):
     // A focused text/view node that is not a button, image, switch, or scroll container
-    const modern = candidates.find(
-      (node) =>
-        node.focused === true &&
-        !/(Button|Image|CheckBox|Switch|RadioButton|SeekBar|ProgressBar|ScrollView|RecyclerView|ListView)/i.test(
-          node.className
-        ) &&
-        /(View|TextView)$/i.test(node.className)
-    );
+    const modern = candidates.find((node) => isModernFocusedTextNode(node));
     if (modern) return modern;
 
     return undefined;
@@ -604,16 +643,17 @@ export class UiNodeFinder {
 
   /**
    * Summarizes visible interactive or labeled elements currently present on screen for diagnostics.
-   * Isolates elements belonging to the target package when packageName is provided.
+   * Isolates elements belonging to the target package when packageName is provided and always
+   * redacts password and editable field text values.
    */
   static getScreenSummary(xml: string, limit: number = 8, packageName?: string): string {
     const allNodes = this.parseNodes(xml);
     const nodes = this.restrictToPackage(allNodes, packageName);
     const visible = nodes
-      .filter((n) => n.text || n.desc || n.resourceId)
+      .filter((n) => n.text || n.desc || n.resourceId || n.password)
       .slice(0, limit)
       .map((n) => {
-        const label = this.deriveCanonicalLabel(n);
+        const label = this.getSafeDisplayLabel(n);
         return `"${label}" (${n.clickable ? 'clickable' : 'static'} at ${n.center.x},${n.center.y})`;
       });
     return visible.length > 0 ? visible.join(', ') : 'No labeled elements found';
@@ -708,15 +748,17 @@ export class UiNodeFinder {
     let unlabeledCount = 0;
 
     for (const node of nodes) {
-      const explicitLabel = (node.text || node.desc || '').trim();
-      const resIdSuffix = node.resourceId ? (node.resourceId.split(':id/').pop() || node.resourceId).trim() : '';
-      const containedLabel = (!explicitLabel && !resIdSuffix && node.clickable) ? findContainedLabel(node, nodes) : undefined;
-      const label = explicitLabel || resIdSuffix || containedLabel || '';
-      const resourceIdSuffix = (resIdSuffix && resIdSuffix !== explicitLabel) ? resIdSuffix : undefined;
       const isInput = isTextInputNode(node);
+      const isSensitive = isSensitiveTextNode(node);
+      const safe = getSafeNodeLabel(node);
+      const explicitLabel = safe.explicitLabel;
+      const resIdSuffix = safe.resIdSuffix;
+      const containedLabel = (!explicitLabel && !resIdSuffix && node.clickable && !isSensitive) ? findContainedLabel(node, nodes) : undefined;
+      const label = isSensitive ? safe.label : (explicitLabel || resIdSuffix || containedLabel || '');
+      const resourceIdSuffix = (resIdSuffix && resIdSuffix !== explicitLabel) ? resIdSuffix : undefined;
 
-      // Detect text truncation / ellipsis indicator
-      if (node.text && (node.text.endsWith('...') || node.text.endsWith('…'))) {
+      // Detect text truncation / ellipsis indicator (never from editable/password/sensitive nodes)
+      if (!isSensitive && node.text && (node.text.endsWith('...') || node.text.endsWith('…'))) {
         if (!truncatedTexts.includes(node.text)) {
           truncatedTexts.push(node.text);
         }
@@ -724,7 +766,7 @@ export class UiNodeFinder {
 
       if (isInput) {
         inputs.push({
-          label: explicitLabel || resIdSuffix || node.resourceId || (node.password ? 'Password Field' : 'Text Field'),
+          label: safe.label,
           password: !!node.password,
           center: node.center,
           bounds: node.bounds,
@@ -759,7 +801,7 @@ export class UiNodeFinder {
             unlabeledCount++;
           }
         }
-      } else if (explicitLabel && explicitLabel.length >= 1) {
+      } else if (!isSensitive && explicitLabel && explicitLabel.length >= 1) {
         textsSet.add(explicitLabel);
       }
     }

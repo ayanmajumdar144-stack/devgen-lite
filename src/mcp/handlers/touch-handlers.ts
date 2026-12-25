@@ -133,7 +133,7 @@ export async function handleTouchTool(
               }
               x = element.center.x;
               y = element.center.y;
-              resolvedLabel = UiNodeFinder.deriveCanonicalLabel(element);
+              resolvedLabel = UiNodeFinder.getSafeDisplayLabel(element);
             } else {
               throw new Error('Either "x" and "y" coordinates or "targetLabel"/"text"/"desc"/"resourceId"/"targetTag" must be provided for devgen_lite_tap.');
             }

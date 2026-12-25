@@ -703,24 +703,24 @@ export class AdbBridge {
     const sanitizedSerial = serial.replace(/[^a-zA-Z0-9_-]/g, '_');
     const dumpPath = `/data/local/tmp/devgen_dump_${sanitizedSerial}.xml`;
     try {
-      // 1. First attempt: use --compressed for cleaner tokens and speed. Overwrite in-place without rm overhead.
-      const res = await this.executeShell(
-        serial,
-        `uiautomator dump --compressed ${dumpPath} && cat ${dumpPath}`,
-        3500
-      );
-      if (res && res.includes('<hierarchy')) {
-        const finalXml = res.slice(res.indexOf('<hierarchy')).trim();
-        rememberSnapshot(finalXml);
-        return finalXml;
+      try {
+        // 1. First attempt: use --compressed for cleaner tokens and speed. Overwrite in-place without rm overhead.
+        const res = await this.executeShell(
+          serial,
+          `uiautomator dump --compressed ${dumpPath} && cat ${dumpPath}`,
+          3500
+        );
+        if (res && res.includes('<hierarchy')) {
+          const finalXml = res.slice(res.indexOf('<hierarchy')).trim();
+          rememberSnapshot(finalXml);
+          return finalXml;
+        }
+      } catch {
+        // Fallback on transient motion
       }
-    } catch {
-      // Fallback on transient motion
-    }
 
-    // 2. Retry with standard dump
-    await new Promise((r) => setTimeout(r, 100));
-    try {
+      // 2. Retry with standard dump
+      await new Promise((r) => setTimeout(r, 100));
       const res = await this.executeShell(
         serial,
         `uiautomator dump ${dumpPath} && cat ${dumpPath}`,

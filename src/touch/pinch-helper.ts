@@ -37,9 +37,19 @@ export class PinchHelper {
     await deployer.ensureDeployed(bridge, serial);
 
     const cmd = `CLASSPATH=${REMOTE_PINCH_DEX_PATH} app_process /data/local/tmp devgen.DevGenPinch ${f1From.x} ${f1From.y} ${f1To.x} ${f1To.y} ${f2From.x} ${f2From.y} ${f2To.x} ${f2To.y} ${durationMs}`;
-    const out = await bridge.executeShell(serial, cmd);
-
-    return out.includes('DEVGEN_PINCH_OK');
+    try {
+      const out = await bridge.executeShell(serial, cmd);
+      if (DexDeployer.isMissingOrCorruptDexError(out)) {
+        deployer.clearDeploymentCache(serial);
+        return false;
+      }
+      return out.includes('DEVGEN_PINCH_OK');
+    } catch (err) {
+      if (err instanceof Error && DexDeployer.isMissingOrCorruptDexError(err.message)) {
+        deployer.clearDeploymentCache(serial);
+      }
+      throw err;
+    }
   }
 
   /**
