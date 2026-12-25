@@ -62,7 +62,7 @@
     "@types/pngjs": "^6.0.5",
     "eslint": "^10.17.0",
     "tsx": "^4.23.16",
-    "typescript": "^5.8.2",
+    "typescript": "^7.1.2",
     "typescript-eslint": "^8.77.0"
   },
   "dependencies": {
