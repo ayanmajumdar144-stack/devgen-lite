@@ -488,7 +488,6 @@ export async function handleTouchTool(
               reportPostObservation: true,
               announceAnomalyOnlyOnContactSuccess: true,
               contactSucceeded: result.success,
-              redactInputValues: true,
             });
 
             const targetMeta =

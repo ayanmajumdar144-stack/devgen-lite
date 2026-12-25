@@ -222,8 +222,6 @@ interface ContactEvidenceOptions {
   announceAnomalyOnlyOnContactSuccess: boolean;
   /** Result of the contact dispatch; read only when the anomaly gate above is enabled. */
   contactSucceeded?: boolean;
-  /** Masks editable/focused input text values before emitting `nextElementsSummary`. */
-  redactInputValues?: boolean;
 }
 
 interface ContactEvidence {
