@@ -5,14 +5,28 @@
  * the soft keyboard (Gboard) visible and open on the screen to preserve realistic layout shifts.
  */
 
+import crypto from 'node:crypto';
 import { AdbBridge } from '../device/adb-bridge.js';
 import { DexDeployer, DexDeploymentError } from './dex-deployer.js';
 
 /** Strict UTF-8 byte cap for clipboard payloads dispatched to DevGenClip. */
 export const MAX_CLIPBOARD_BYTES = 65_536;
 
+/** Strict Base64 stdin byte cap (covers 65,536 UTF-8 bytes encoded + optional trailing CR/LF). */
+export const MAX_CLIPBOARD_BASE64_BYTES = 88_000;
+
+const NONCE_HEX_REGEX = /^[0-9a-f]{32}$/;
+const STRUCTURED_INVOKE_ERR_REGEX = /^DEVGEN_CLIP_ERR:INVOKE_FAILED:([A-Za-z0-9_$]+)$/;
+
+export type ClipboardClearStatus = 'CLEARED' | 'SKIPPED_CHANGED' | 'UNSUPPORTED' | 'FAILED';
+
 export type ClipboardHelperErrorCode =
   | 'PAYLOAD_TOO_LARGE'
+  | 'INVALID_ARGS'
+  | 'INVALID_BASE64'
+  | 'UNSUPPORTED_SET_SIGNATURE'
+  | 'SERVICE_UNAVAILABLE'
+  | 'INVOKE_FAILED'
   | 'DEX_INTEGRITY_FAILED'
   | 'DEX_DEPLOYMENT_FAILED'
   | 'DEX_MISSING_OR_CORRUPT'
@@ -51,8 +65,62 @@ const REMOTE_CLIP_DEX_PATH = '/data/local/tmp/devgen-lite-clip.dex';
 const deployer = new DexDeployer({ remotePath: REMOTE_CLIP_DEX_PATH, base64: DEVGEN_LITE_CLIP_DEX_BASE64 });
 
 export class ClipboardHelper {
+  /** Generates a 32-character lowercase hexadecimal opaque nonce for clipboard cleanup guarding. */
+  static generateNonce(): string {
+    return crypto.randomBytes(16).toString('hex');
+  }
+
+  /** Returns true when `nonce` is a valid 32-character lowercase hexadecimal token. */
+  static isValidNonce(nonce: string): boolean {
+    return NONCE_HEX_REGEX.test(nonce);
+  }
+
+  /** Parses structured clean-room `DEVGEN_CLIP_ERR:*` tokens into typed, content-free errors. */
+  static parseStructuredError(output: string): ClipboardHelperError | undefined {
+    for (const rawLine of output.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      switch (line) {
+        case 'DEVGEN_CLIP_ERR:INVALID_ARGS':
+          return new ClipboardHelperError('INVALID_ARGS', 'Clipboard helper rejected invalid arguments.');
+        case 'DEVGEN_CLIP_ERR:PAYLOAD_TOO_LARGE':
+          return new ClipboardHelperError('PAYLOAD_TOO_LARGE', `Clipboard payload exceeds limit (${MAX_CLIPBOARD_BYTES} bytes).`);
+        case 'DEVGEN_CLIP_ERR:INVALID_BASE64':
+          return new ClipboardHelperError('INVALID_BASE64', 'Clipboard helper rejected invalid Base64 input.');
+        case 'DEVGEN_CLIP_ERR:UNSUPPORTED_SET_SIGNATURE':
+          return new ClipboardHelperError('UNSUPPORTED_SET_SIGNATURE', 'Device IClipboard.setPrimaryClip signature is unsupported.');
+        case 'DEVGEN_CLIP_ERR:SERVICE_UNAVAILABLE':
+          return new ClipboardHelperError('SERVICE_UNAVAILABLE', 'Android clipboard service is unavailable.');
+        default: {
+          const invokeMatch = STRUCTURED_INVOKE_ERR_REGEX.exec(line);
+          if (invokeMatch) {
+            return new ClipboardHelperError('INVOKE_FAILED', `Clipboard helper invocation failed (${invokeMatch[1]}).`);
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+
   /**
-   * Sets clipboard text on the device using devgen-lite-clip.dex via app_process.
+   * Parses clean-room `clear` stdout into a distinct cleanup status without guessing.
+   * Fails closed unless no errors are present and exactly one recognized clear-status line appears.
+   */
+  static parseClearStatus(output: string): ClipboardClearStatus {
+    if (ClipboardHelper.parseStructuredError(output) || DexDeployer.hasHelperErrorMarker(output)) {
+      return 'FAILED';
+    }
+    const matched: ClipboardClearStatus[] = [];
+    for (const rawLine of output.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line === 'DEVGEN_CLIP_CLEAR_OK') matched.push('CLEARED');
+      else if (line === 'DEVGEN_CLIP_CLEAR_SKIPPED_CHANGED') matched.push('SKIPPED_CHANGED');
+      else if (line === 'DEVGEN_CLIP_CLEAR_UNSUPPORTED') matched.push('UNSUPPORTED');
+    }
+    return matched.length === 1 ? matched[0] : 'FAILED';
+  }
+
+  /**
+   * Sets clipboard text on the device using the currently embedded devgen-lite-clip.dex via app_process.
    * Rejects payloads larger than MAX_CLIPBOARD_BYTES (UTF-8) before deployment or process spawn.
    * Throws typed, content-free ClipboardHelperError on validation, deployment, integrity, or execution failure.
    */
@@ -65,6 +133,93 @@ export class ClipboardHelper {
       );
     }
 
+    await ClipboardHelper.ensureDeployedSafe(bridge, serial);
+
+    const b64Payload = Buffer.from(text, 'utf8').toString('base64');
+    const cmd = `CLASSPATH=${REMOTE_CLIP_DEX_PATH} app_process /data/local/tmp devgen.DevGenClip '${b64Payload}'`;
+    try {
+      const out = await bridge.executeShell(serial, cmd, undefined, true);
+      return ClipboardHelper.validateSetOutput(out, serial);
+    } catch (err) {
+      throw ClipboardHelper.toSanitizedExecutionError(err, serial);
+    }
+  }
+
+  /**
+   * Clean-room stdin transport path (`set <nonce>` via `adb exec-in`).
+   * Keeps Base64 payload out of process argv (`/proc/<pid>/cmdline`).
+   * Gated behind explicit caller opt-in until the clean-room DEX passes CI reproducibility and
+   * API 26/28/29 emulator verification.
+   */
+  static async setClipboardWithStdin(
+    bridge: AdbBridge,
+    text: string,
+    serial: string,
+    nonce: string
+  ): Promise<boolean> {
+    if (!ClipboardHelper.isValidNonce(nonce)) {
+      throw new ClipboardHelperError('INVALID_ARGS', 'Clipboard nonce must be 32 lowercase hex characters.');
+    }
+    const byteLength = Buffer.byteLength(text, 'utf8');
+    if (byteLength > MAX_CLIPBOARD_BYTES) {
+      throw new ClipboardHelperError(
+        'PAYLOAD_TOO_LARGE',
+        `Clipboard payload exceeds limit (${byteLength} bytes > ${MAX_CLIPBOARD_BYTES} bytes).`
+      );
+    }
+
+    const b64Payload = Buffer.from(text, 'utf8').toString('base64');
+    if (Buffer.byteLength(b64Payload, 'utf8') > MAX_CLIPBOARD_BASE64_BYTES) {
+      throw new ClipboardHelperError(
+        'PAYLOAD_TOO_LARGE',
+        `Encoded clipboard payload exceeds stdin limit (${MAX_CLIPBOARD_BASE64_BYTES} bytes).`
+      );
+    }
+
+    await ClipboardHelper.ensureDeployedSafe(bridge, serial);
+
+    const cmd = `CLASSPATH=${REMOTE_CLIP_DEX_PATH} app_process /data/local/tmp devgen.DevGenClip set ${nonce}`;
+    try {
+      const out = await bridge.executeShellWithStdin(serial, cmd, b64Payload, undefined, true);
+      return ClipboardHelper.validateSetOutput(out, serial);
+    } catch (err) {
+      throw ClipboardHelper.toSanitizedExecutionError(err, serial);
+    }
+  }
+
+  /**
+   * Clean-room metadata-only, nonce-guarded clipboard cleanup (`clear <nonce>`).
+   * Never calls getPrimaryClip(); never overwrites newer user clipboard entries.
+   */
+  static async clearClipboard(
+    bridge: AdbBridge,
+    serial: string,
+    nonce: string
+  ): Promise<ClipboardClearStatus> {
+    if (!ClipboardHelper.isValidNonce(nonce)) {
+      throw new ClipboardHelperError('INVALID_ARGS', 'Clipboard nonce must be 32 lowercase hex characters.');
+    }
+
+    await ClipboardHelper.ensureDeployedSafe(bridge, serial);
+
+    const cmd = `CLASSPATH=${REMOTE_CLIP_DEX_PATH} app_process /data/local/tmp devgen.DevGenClip clear ${nonce}`;
+    try {
+      const out = await bridge.executeShell(serial, cmd, undefined, true);
+      if (DexDeployer.isMissingOrCorruptDexError(out)) {
+        deployer.clearDeploymentCache(serial);
+        return 'FAILED';
+      }
+      return ClipboardHelper.parseClearStatus(out);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (DexDeployer.isMissingOrCorruptDexError(msg)) {
+        deployer.clearDeploymentCache(serial);
+      }
+      return 'FAILED';
+    }
+  }
+
+  private static async ensureDeployedSafe(bridge: AdbBridge, serial: string): Promise<void> {
     try {
       await deployer.ensureDeployed(bridge, serial);
     } catch (err) {
@@ -76,39 +231,42 @@ export class ClipboardHelper {
         'Failed to deploy clipboard helper DEX to device.'
       );
     }
+  }
 
-    const b64Payload = Buffer.from(text, 'utf8').toString('base64');
-    const cmd = `CLASSPATH=${REMOTE_CLIP_DEX_PATH} app_process /data/local/tmp devgen.DevGenClip '${b64Payload}'`;
-    try {
-      const out = await bridge.executeShell(serial, cmd, undefined, true);
-      if (DexDeployer.isMissingOrCorruptDexError(out)) {
-        deployer.clearDeploymentCache(serial);
-        throw new ClipboardHelperError(
-          'DEX_MISSING_OR_CORRUPT',
-          'Clipboard helper DEX was missing or unreadable on device; deployment cache cleared.'
-        );
-      }
-      if (DexDeployer.hasHelperErrorMarker(out)) {
-        throw new ClipboardHelperError(
-          'HELPER_REPORTED_ERROR',
-          'Clipboard helper reported an error during execution.'
-        );
-      }
-      return DexDeployer.hasExactOutputLine(out, 'DEVGEN_CLIP_OK');
-    } catch (err) {
-      if (err instanceof ClipboardHelperError) {
-        throw err;
-      }
-      const msg = err instanceof Error ? err.message : '';
-      if (DexDeployer.isMissingOrCorruptDexError(msg)) {
-        deployer.clearDeploymentCache(serial);
-      }
-      const safeMessage =
-        SANITIZED_ADB_TIMEOUT_REGEX.test(msg) || SANITIZED_ADB_FAILURE_REGEX.test(msg)
-          ? msg
-          : 'Clipboard helper execution failed.';
-      throw new ClipboardHelperError('HELPER_EXECUTION_FAILED', safeMessage);
+  private static validateSetOutput(out: string, serial: string): boolean {
+    if (DexDeployer.isMissingOrCorruptDexError(out)) {
+      deployer.clearDeploymentCache(serial);
+      throw new ClipboardHelperError(
+        'DEX_MISSING_OR_CORRUPT',
+        'Clipboard helper DEX was missing or unreadable on device; deployment cache cleared.'
+      );
     }
+    const structuredError = ClipboardHelper.parseStructuredError(out);
+    if (structuredError) {
+      throw structuredError;
+    }
+    if (DexDeployer.hasHelperErrorMarker(out)) {
+      throw new ClipboardHelperError(
+        'HELPER_REPORTED_ERROR',
+        'Clipboard helper reported an error during execution.'
+      );
+    }
+    return DexDeployer.hasExactOutputLine(out, 'DEVGEN_CLIP_OK');
+  }
+
+  private static toSanitizedExecutionError(err: unknown, serial: string): ClipboardHelperError {
+    if (err instanceof ClipboardHelperError) {
+      return err;
+    }
+    const msg = err instanceof Error ? err.message : '';
+    if (DexDeployer.isMissingOrCorruptDexError(msg)) {
+      deployer.clearDeploymentCache(serial);
+    }
+    const safeMessage =
+      SANITIZED_ADB_TIMEOUT_REGEX.test(msg) || SANITIZED_ADB_FAILURE_REGEX.test(msg)
+        ? msg
+        : 'Clipboard helper execution failed.';
+    return new ClipboardHelperError('HELPER_EXECUTION_FAILED', safeMessage);
   }
 
   /**

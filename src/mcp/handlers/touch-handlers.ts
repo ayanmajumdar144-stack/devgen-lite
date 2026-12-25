@@ -520,6 +520,7 @@ export async function handleTouchTool(
               postObservation: evidence.postObservation,
               actionEvidence: formatActionEvidence(result.success, evidence.postObservation).trim(),
               details: result.details,
+              ...(result.clipboardCleanup ? { clipboardCleanup: result.clipboardCleanup } : {}),
               autoSubmit: autoSubmitNote || undefined,
               ...settlePayloadFields(evidence),
               driftAlert: evidence.driftAlert || undefined,

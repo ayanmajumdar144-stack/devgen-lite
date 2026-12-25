@@ -2669,3 +2669,234 @@ test('Phase 1: exact success tokens, 64 KiB UTF-8 clipboard limit, and typed non
   }
 });
 
+test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cleanup, and manifest verification', async (t) => {
+  const CLIP_SHA256 = '9e2edecee32ec680b32fc437db083f04a2d450c689eed0d9d629e141b898fe40';
+  const SENTINEL = 'SYNTHETIC_PHASE2_SECRET_731942';
+  const execFileAsync = promisify(execFile);
+  t.after(() => {
+    ClipboardHelper.clearDeploymentCache();
+  });
+
+  // 1. Nonce format & uniqueness
+  const nonceA = ClipboardHelper.generateNonce();
+  const nonceB = ClipboardHelper.generateNonce();
+  assert.match(nonceA, /^[0-9a-f]{32}$/);
+  assert.notEqual(nonceA, nonceB);
+  assert.equal(ClipboardHelper.isValidNonce(nonceA), true);
+  for (const badNonce of ['', 'abc', nonceA.toUpperCase(), `${nonceA}0`, 'g'.repeat(32)]) {
+    assert.equal(ClipboardHelper.isValidNonce(badNonce), false, badNonce);
+  }
+
+  // 2. Every structured clean-room error token maps to its exact typed error code without leaking content
+  const tokenCases: Array<[string, string]> = [
+    ['DEVGEN_CLIP_ERR:INVALID_ARGS', 'INVALID_ARGS'],
+    ['DEVGEN_CLIP_ERR:PAYLOAD_TOO_LARGE', 'PAYLOAD_TOO_LARGE'],
+    ['DEVGEN_CLIP_ERR:INVALID_BASE64', 'INVALID_BASE64'],
+    ['DEVGEN_CLIP_ERR:UNSUPPORTED_SET_SIGNATURE', 'UNSUPPORTED_SET_SIGNATURE'],
+    ['DEVGEN_CLIP_ERR:SERVICE_UNAVAILABLE', 'SERVICE_UNAVAILABLE'],
+    ['DEVGEN_CLIP_ERR:INVOKE_FAILED:SecurityException', 'INVOKE_FAILED'],
+  ];
+  for (const [token, expectedCode] of tokenCases) {
+    const parsed = ClipboardHelper.parseStructuredError(`WARN: notice\n${token}\n`);
+    assert.ok(parsed instanceof ClipboardHelperError, token);
+    assert.equal(parsed.code, expectedCode, token);
+    assert.equal('cause' in parsed, false, token);
+    assert.equal(util.inspect(parsed).includes(SENTINEL), false, token);
+  }
+  assert.equal(ClipboardHelper.parseStructuredError('DEVGEN_CLIP_OK'), undefined);
+
+  // 3. Clear status parser distinguishes CLEARED / SKIPPED_CHANGED / UNSUPPORTED / FAILED
+  assert.equal(ClipboardHelper.parseClearStatus('DEVGEN_CLIP_CLEAR_OK'), 'CLEARED');
+  assert.equal(ClipboardHelper.parseClearStatus('DEVGEN_CLIP_CLEAR_SKIPPED_CHANGED'), 'SKIPPED_CHANGED');
+  assert.equal(ClipboardHelper.parseClearStatus('DEVGEN_CLIP_CLEAR_UNSUPPORTED'), 'UNSUPPORTED');
+  assert.equal(ClipboardHelper.parseClearStatus('DEVGEN_CLIP_ERR:SERVICE_UNAVAILABLE'), 'FAILED');
+  assert.equal(ClipboardHelper.parseClearStatus('java.lang.SecurityException\nDEVGEN_CLIP_CLEAR_OK'), 'FAILED');
+  assert.equal(ClipboardHelper.parseClearStatus('DEVGEN_CLIP_CLEAR_OK\nDEVGEN_CLIP_CLEAR_SKIPPED_CHANGED'), 'FAILED');
+  assert.equal(ClipboardHelper.parseClearStatus('DEVGEN_CLIP_CLEAR_OK\nDEVGEN_CLIP_CLEAR_OK'), 'FAILED');
+  assert.equal(ClipboardHelper.parseClearStatus('UNKNOWN_OUTPUT'), 'FAILED');
+
+  // 4. Stdin transport keeps Base64 payload out of argv and enforces nonce + UTF-8 limits
+  {
+    const serial = 'phase2-stdin-serial';
+    let lastCmd = '';
+    let lastStdin = '';
+    let shellCount = 0;
+    let stdinCount = 0;
+    let clearOut = 'DEVGEN_CLIP_CLEAR_OK';
+    const bridge = {
+      resolveActiveSerial: async () => serial,
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_s: string, cmd: string) => {
+        shellCount++;
+        lastCmd = cmd;
+        if (cmd.startsWith('sha256sum ')) return `${CLIP_SHA256}  /data/local/tmp/devgen-lite-clip.dex`;
+        if (cmd.includes('devgen.DevGenClip clear ')) return clearOut;
+        return '';
+      },
+      executeShellWithStdin: async (_s: string, cmd: string, stdinData: Buffer | string) => {
+        stdinCount++;
+        lastCmd = cmd;
+        lastStdin = typeof stdinData === 'string' ? stdinData : stdinData.toString('utf8');
+        return 'DEVGEN_CLIP_OK';
+      },
+    } as unknown as AdbBridge;
+
+    // Invalid nonce rejected before deploy/spawn
+    await assert.rejects(
+      ClipboardHelper.setClipboardWithStdin(bridge, `বাংলা ${SENTINEL}`, serial, 'bad-nonce'),
+      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'INVALID_ARGS'
+    );
+    assert.equal(shellCount, 0);
+    assert.equal(stdinCount, 0);
+
+    // Multi-script payload: Bengali + emoji (4-byte UTF-8) + CJK
+    const multiScript = `বাংলা 😀 漢字 ${SENTINEL}`;
+    const expectedB64 = Buffer.from(multiScript, 'utf8').toString('base64');
+    assert.equal(await ClipboardHelper.setClipboardWithStdin(bridge, multiScript, serial, nonceA), true);
+    assert.equal(stdinCount, 1);
+    assert.equal(lastStdin, expectedB64);
+    assert.equal(lastCmd.includes(expectedB64), false, 'Base64 payload must never appear in argv');
+    assert.equal(lastCmd.includes(SENTINEL), false, 'sentinel must never appear in argv');
+    assert.ok(lastCmd.endsWith(`set ${nonceA}`));
+
+    // Boundary check: emoji 4-byte UTF-8 overflow rejected pre-spawn
+    const emojiOver = '😀'.repeat(16_385); // 65,540 bytes > 65,536 bytes
+    assert.ok(emojiOver.length < MAX_CLIPBOARD_BYTES);
+    assert.ok(Buffer.byteLength(emojiOver, 'utf8') > MAX_CLIPBOARD_BYTES);
+    const prevStdinCount = stdinCount;
+    await assert.rejects(
+      ClipboardHelper.setClipboardWithStdin(bridge, emojiOver, serial, nonceA),
+      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'PAYLOAD_TOO_LARGE'
+    );
+    assert.equal(stdinCount, prevStdinCount);
+
+    // TouchEngine clean-room lifecycle: paste succeeds and reports separate cleanup status honestly
+    const engine = new TouchEngine(bridge);
+    clearOut = 'DEVGEN_CLIP_CLEAR_SKIPPED_CHANGED';
+    const resSkipped = await engine.inputText(multiScript, {
+      serial,
+      verifyDelivery: false,
+      dismissKeyboard: false,
+      useCleanRoomClipboard: true,
+      clipboardCleanupDelayMs: 0,
+    });
+    assert.equal(resSkipped.success, true);
+    assert.equal(resSkipped.clipboardCleanup, 'SKIPPED_CHANGED');
+    assert.equal(JSON.stringify(resSkipped).includes(SENTINEL), false);
+
+    clearOut = 'DEVGEN_CLIP_ERR:SERVICE_UNAVAILABLE';
+    const resFailed = await engine.inputText(multiScript, {
+      serial,
+      verifyDelivery: false,
+      dismissKeyboard: false,
+      useCleanRoomClipboard: true,
+      clipboardCleanupDelayMs: 0,
+    });
+    assert.equal(resFailed.success, true);
+    assert.equal(resFailed.clipboardCleanup, 'FAILED');
+    assert.match(resFailed.details, /Clipboard cleanup: FAILED/);
+    assert.equal(JSON.stringify(resFailed).includes(SENTINEL), false);
+
+    // Structured MCP response payload includes clipboardCleanup independently of success
+    const mcpCtx = {
+      bridge,
+      resolveTargetPackage: () => undefined,
+      invalidateSettledFreshness: () => {},
+      readInteractionSource: async () => undefined,
+      touchEngine: { inputText: async () => resSkipped },
+      checkInteractionHealth: async () => undefined,
+      observeContactOutcome: async () => ({ status: 'UNAVAILABLE' as const }),
+    } as unknown as ServerContext;
+    const mcpRes = await handleTouchTool(mcpCtx, 'devgen_lite_input_text', {
+      text: multiScript,
+      verifyDelivery: false,
+      settle: false,
+      dismissKeyboard: false,
+    });
+    assert.equal(mcpRes?.structuredContent?.success, true);
+    assert.equal(mcpRes?.structuredContent?.clipboardCleanup, 'SKIPPED_CHANGED');
+    assert.equal(JSON.stringify(mcpRes).includes(SENTINEL), false);
+
+    // Mixed DEVGEN_CLIP_ERR + DEVGEN_CLIP_OK through setClipboardWithStdin preserves structured error
+    const mixedBridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd.startsWith('sha256sum ')) return `${CLIP_SHA256}  /data/local/tmp/devgen-lite-clip.dex`;
+        return '';
+      },
+      executeShellWithStdin: async () => 'DEVGEN_CLIP_ERR:INVALID_BASE64\nDEVGEN_CLIP_OK',
+    } as unknown as AdbBridge;
+    await assert.rejects(
+      ClipboardHelper.setClipboardWithStdin(mixedBridge, `বাংলা ${SENTINEL}`, 'phase2-mixed-err', nonceA),
+      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'INVALID_BASE64' && !('cause' in err)
+    );
+
+    // Paste failure (keyevent 279 throws) still triggers best-effort nonce-guarded cleanup & preserves paste error
+    let clearCalledOnPasteError = false;
+    const pasteFailBridge = {
+      resolveActiveSerial: async () => 'phase2-paste-fail',
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd.startsWith('sha256sum ')) return `${CLIP_SHA256}  /data/local/tmp/devgen-lite-clip.dex`;
+        if (cmd === 'input keyevent 279') throw new Error('ADB command failed [sensitive payload omitted] (code 1)');
+        if (cmd.includes('devgen.DevGenClip clear ')) {
+          clearCalledOnPasteError = true;
+          return 'DEVGEN_CLIP_CLEAR_OK';
+        }
+        return '';
+      },
+      executeShellWithStdin: async () => 'DEVGEN_CLIP_OK',
+    } as unknown as AdbBridge;
+    const pasteFailEngine = new TouchEngine(pasteFailBridge);
+    await assert.rejects(
+      pasteFailEngine.inputText(multiScript, {
+        serial: 'phase2-paste-fail',
+        verifyDelivery: false,
+        dismissKeyboard: false,
+        useCleanRoomClipboard: true,
+        clipboardCleanupDelayMs: 0,
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /ADB command failed \[sensitive payload omitted\] \(code 1\)/);
+        assert.match(err.message, /\[Clipboard cleanup: CLEARED\]/);
+        assert.equal(err.message.includes(SENTINEL), false);
+        return true;
+      }
+    );
+    assert.equal(clearCalledOnPasteError, true, 'cleanup must run even when keyevent 279 throws');
+  }
+
+  // 5. Real AdbBridge.executeShellWithStdin failure & redaction (using Node stub, no ADB/device)
+  {
+    const stubBridge = new AdbBridge({ adbPath: process.execPath, defaultTimeoutMs: 2000 });
+    const fakeSerial = 'phase2-node-stub';
+    await assert.rejects(
+      stubBridge.executeShellWithStdin(fakeSerial, 'unused-cmd', Buffer.from(`secret-${SENTINEL}`), 2000, true),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /^ADB command failed \[sensitive payload omitted\]/);
+        assert.equal(err.message.includes(SENTINEL), false);
+        assert.equal(err.message.includes(fakeSerial), false);
+        return true;
+      }
+    );
+  }
+
+  // 6. DEX manifest script passes & build.mjs rejects missing --out argument
+  {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const { stdout } = await execFileAsync(process.execPath, [path.join(repoRoot, 'scripts', 'verify-dex.mjs')]);
+    assert.match(stdout, /DEX manifest verified: DevGenClip \[legacyEmbedded\]/);
+    assert.match(stdout, /9e2edecee32ec680b32fc437db083f04a2d450c689eed0d9d629e141b898fe40/);
+
+    await assert.rejects(
+      execFileAsync(process.execPath, [path.join(repoRoot, 'android-helpers', 'build.mjs'), '--out']),
+      /Missing output file path after --out/
+    );
+    await assert.rejects(
+      execFileAsync(process.execPath, [path.join(repoRoot, 'android-helpers', 'build.mjs'), '--out', '--check-reproducible']),
+      /Missing output file path after --out/
+    );
+  }
+});
+

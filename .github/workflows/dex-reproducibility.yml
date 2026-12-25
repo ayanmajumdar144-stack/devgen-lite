@@ -1,0 +1,72 @@
+name: DEX Reproducibility
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'android-helpers/**'
+      - 'scripts/verify-dex.mjs'
+      - 'src/touch/clipboard-helper.ts'
+      - '.github/workflows/dex-reproducibility.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'android-helpers/**'
+      - 'scripts/verify-dex.mjs'
+      - 'src/touch/clipboard-helper.ts'
+      - '.github/workflows/dex-reproducibility.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dex-repro-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-and-verify-devgen-clip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Verify embedded DEX manifest integrity
+        run: node scripts/verify-dex.mjs
+
+      - name: Install pinned Android SDK components (android-34, build-tools 35.0.0)
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          if [ -z "$SDK_ROOT" ]; then
+            echo "ANDROID_HOME / ANDROID_SDK_ROOT is not set on runner." >&2
+            exit 1
+          fi
+          SDKMANAGER="$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK_ROOT" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-34" "build-tools;35.0.0"
+
+      - name: Double-build DevGenClip and verify byte-for-byte reproducibility
+        run: node android-helpers/build.mjs --check-reproducible --out "$RUNNER_TEMP/devgen-clip.dex"
+
+      - name: Static bytecode policy scan (dexdump -d)
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          DEXDUMP="$SDK_ROOT/build-tools/35.0.0/dexdump"
+          DUMP_FILE="$RUNNER_TEMP/devgen-clip.dump"
+          "$DEXDUMP" -d "$RUNNER_TEMP/devgen-clip.dex" > "$DUMP_FILE"
+          head -n 5 "$DUMP_FILE"
+          if grep -Eq "Ljava/net/|Ljava/io/File|Ljava/lang/Runtime;\.exec|Ljava/lang/Process|Ldalvik/system/VMRuntime|printStackTrace|setHiddenApiExemptions|getPrimaryClipAsPackage|setPrimaryClipAsPackage|\"getPrimaryClip\"" "$DUMP_FILE"; then
+            echo "ERROR: Prohibited API or behavior found in clean-room DevGenClip bytecode!" >&2
+            exit 1
+          fi
+          echo "Static bytecode policy scan passed."

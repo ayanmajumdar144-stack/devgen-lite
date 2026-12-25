@@ -17,6 +17,8 @@ export interface GestureResult {
 
 export interface TextInputResult extends GestureResult {
   verificationSnapshot?: HierarchySnapshot;
+  /** Separate status of post-paste nonce-guarded clipboard cleanup when the clean-room protocol is active. */
+  clipboardCleanup?: 'CLEARED' | 'SKIPPED_CHANGED' | 'UNSUPPORTED' | 'FAILED';
 }
 
 export interface TouchEngineOptions {
@@ -34,6 +36,15 @@ export interface TextInputOptions {
   packageName?: string;
   /** Whether to verify delivery by taking an accessibility hierarchy snapshot (default: true). Set false for instant fast-path typing. */
   verifyDelivery?: boolean;
+  /**
+   * Enables the clean-room DevGenClip stdin + nonce-guarded cleanup protocol.
+   * Remains false until the clean-room DEX binary passes CI reproducibility and emulator verification.
+   */
+  useCleanRoomClipboard?: boolean;
+  /** Whether to attempt nonce-guarded clipboard cleanup after paste when clean-room protocol is enabled (default: true). */
+  clearClipboardAfterPaste?: boolean;
+  /** Bounded settle delay in ms before invoking nonce-guarded clipboard cleanup (0-5000, default: 350). */
+  clipboardCleanupDelayMs?: number;
 }
 
 export interface FlickOptions {
