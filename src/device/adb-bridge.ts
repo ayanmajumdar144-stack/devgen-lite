@@ -339,7 +339,7 @@ export class AdbBridge {
         state: ['device', 'offline', 'unauthorized'].includes(state) ? state : 'unknown',
       };
 
-      // Parse metadata pairs (e.g. model:pipa product:pipa_in transport_id:18)
+      // Parse metadata pairs (e.g. model:device_model product:device_product transport_id:1)
       for (let j = 2; j < parts.length; j++) {
         const [key, val] = parts[j].split(':');
         if (key === 'product') info.product = val;
