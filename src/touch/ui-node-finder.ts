@@ -113,15 +113,14 @@ function getResourceIdSuffix(resourceId?: string): string {
   return (resourceId.split(':id/').pop() || resourceId).trim();
 }
 
-/** Returns a safe accessibility label for a node, suppressing password and editable field text. */
+/** Returns a safe accessibility label for a node, suppressing text and content-desc on password and editable/focused input nodes. */
 function getSafeNodeLabel(node: UiNodeMatch): { label: string; explicitLabel: string; resIdSuffix: string } {
   const resIdSuffix = getResourceIdSuffix(node.resourceId);
   if (node.password === true) {
     return { label: resIdSuffix || 'Password Field', explicitLabel: '', resIdSuffix };
   }
   if (isSensitiveTextNode(node)) {
-    const safeDesc = node.desc && node.desc !== node.text ? node.desc.trim() : '';
-    return { label: safeDesc || resIdSuffix || 'Text Field', explicitLabel: safeDesc, resIdSuffix };
+    return { label: resIdSuffix || 'Text Field', explicitLabel: '', resIdSuffix };
   }
   const explicitLabel = (node.text || node.desc || '').trim();
   return { label: explicitLabel || resIdSuffix || '', explicitLabel, resIdSuffix };
@@ -571,9 +570,9 @@ export class UiNodeFinder {
   }
 
   /**
-   * Masks non-empty `text` attributes on editable/focused text-entry nodes (and matching
-   * `content-desc` mirrors, or any non-empty `content-desc` on `password="true"` nodes) so
-   * hierarchy snapshots and summaries cannot expose user-entered or password strings.
+   * Masks non-empty `text` and `content-desc` attributes on password, editable, and modern
+   * focused text-entry nodes so hierarchy snapshots and summaries cannot expose user-entered,
+   * password, or distinct content-desc strings.
    */
   static redactInputFieldText(xml: string, replacement: string = '[REDACTED]'): string {
     if (!xml) return xml;
@@ -604,7 +603,7 @@ export class UiNodeFinder {
         updated = updated.replace(/\btext=("[^"]*"|'[^']*')/, `text=${textAttr.quote}${replacement}${textAttr.quote}`);
       }
       const descAttr = readAttr(attrs, 'content-desc');
-      if (descAttr && descAttr.value && (isPassword || (textAttr?.value && descAttr.value === textAttr.value))) {
+      if (descAttr && descAttr.value) {
         updated = updated.replace(
           /\bcontent-desc=("[^"]*"|'[^']*')/,
           `content-desc=${descAttr.quote}${replacement}${descAttr.quote}`

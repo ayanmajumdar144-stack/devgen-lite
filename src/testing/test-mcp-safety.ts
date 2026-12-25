@@ -2097,24 +2097,15 @@ test('Nested child label redaction: findContainedLabel skips editable, password,
     '</node></hierarchy>',
   ].join('');
 
-  const assertNoNestedSecrets = (text: string, label: string, includeEditDesc = true) => {
-    const forbidden = includeEditDesc
-      ? [EDIT_SECRET, PW_TEXT_SECRET, PW_DESC_SECRET, EDIT_DESC_SECRET]
-      : [EDIT_SECRET, PW_TEXT_SECRET, PW_DESC_SECRET];
-    for (const s of forbidden) {
+  const assertNoNestedSecrets = (text: string, label: string) => {
+    for (const s of [EDIT_SECRET, PW_TEXT_SECRET, PW_DESC_SECRET, EDIT_DESC_SECRET]) {
       assert.ok(!text.includes(s), `${label} must not contain ${s}`);
     }
   };
 
-  // Compact inspection check: findContainedLabel must never leak ANY sensitive child text or desc into parent labels
+  // Compact inspection check: neither parent labels nor inputs[] may expose ANY sensitive child text or desc
   const compact = UiNodeFinder.getCompactInspection(xml, PKG);
-  assertNoNestedSecrets(JSON.stringify(compact.clickables), 'compact.clickables');
-  assertNoNestedSecrets(JSON.stringify(compact.texts), 'compact.texts');
-  assertNoNestedSecrets(JSON.stringify(compact.truncatedTexts), 'compact.truncatedTexts');
-  assertNoNestedSecrets(JSON.stringify(compact.smallTargetWarnings), 'compact.smallTargetWarnings');
-  assertNoNestedSecrets(JSON.stringify(compact.tightSpacingAlerts), 'compact.tightSpacingAlerts');
-  // inputs[] must never leak EditText text, password text, or password content-desc
-  assertNoNestedSecrets(JSON.stringify(compact.inputs), 'compact.inputs', false);
+  assertNoNestedSecrets(JSON.stringify(compact), 'getCompactInspection');
   assert.ok(compact.clickables.some((c) => c.label === 'Continue'));
   assert.ok(compact.clickables.some((c) => c.label === 'Filter Label'));
   assert.ok(compact.clickables.some((c) => c.resourceIdSuffix === 'card_row'));
@@ -2173,9 +2164,7 @@ test('Nested child label redaction: findContainedLabel skips editable, password,
 
   const insp = await client.callTool({ name: 'devgen_lite_inspect_screen', arguments: { targetPackage: PKG, fresh: true } });
   const inspJson = JSON.stringify(insp);
-  assertNoNestedSecrets(inspJson, 'devgen_lite_inspect_screen', false);
-  const inspData = (insp.structuredContent as { measurements: { hierarchyDerived: { data: { inspection: { clickables: unknown[] } } } } }).measurements.hierarchyDerived.data.inspection;
-  assertNoNestedSecrets(JSON.stringify(inspData.clickables), 'devgen_lite_inspect_screen clickables');
+  assertNoNestedSecrets(inspJson, 'devgen_lite_inspect_screen');
   assert.ok(inspJson.includes('Continue'));
   assert.ok(inspJson.includes('Filter Label'));
   assert.ok(inspJson.includes('card_row'));
@@ -2185,7 +2174,113 @@ test('Nested child label redaction: findContainedLabel skips editable, password,
 
   const notFound = await client.callTool({ name: 'devgen_lite_dispatch_gesture', arguments: { action: 'tap', targetLabel: 'MissingTarget', targetPackage: PKG } });
   assert.equal(notFound.isError, true);
-  assertNoNestedSecrets(JSON.stringify(notFound), 'element-not-found error', false);
-  assertNoNestedSecrets(fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8'), 'friction.jsonl', false);
+  assertNoNestedSecrets(JSON.stringify(notFound), 'element-not-found error');
+  assertNoNestedSecrets(fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8'), 'friction.jsonl');
+});
+
+test('Distinct content-desc suppression on EditText, focused Compose/WebView View, and nested clickable parent', async (t) => {
+  const SECRET = 'USER_SECRET';
+  const SECRET_VARIANT = 'USER_SECRET_VARIANT';
+  const PKG = 'com.example.descprivacy';
+
+  const xml = [
+    '<hierarchy>',
+    `<node package="${PKG}" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]">`,
+    // a. EditText with distinct text and content-desc, plus resource-id fallback
+    `<node package="${PKG}" class="android.widget.EditText" resource-id="${PKG}:id/search_box" text="${SECRET}" content-desc="${SECRET_VARIANT}" bounds="[0,100][1000,200]"/>`,
+    // b. Focused Compose/WebView View with distinct text and content-desc, clickable + resource-id
+    `<node package="${PKG}" class="android.view.View" focused="true" clickable="true" resource-id="${PKG}:id/compose_input" text="${SECRET}" content-desc="${SECRET_VARIANT}" bounds="[0,240][1000,340]"/>`,
+    // c. Nested clickable parent wrapping EditText with distinct text/desc (no resource-id)
+    `<node package="${PKG}" class="android.view.ViewGroup" clickable="true" bounds="[0,380][1000,480]">`,
+    `<node package="${PKG}" class="android.widget.EditText" text="${SECRET}" content-desc="${SECRET_VARIANT}" bounds="[10,390][900,470]"/>`,
+    `</node>`,
+    // Ordinary static label remains visible
+    `<node package="${PKG}" class="android.widget.Button" clickable="true" text="Save" bounds="[0,520][400,620]"/>`,
+    '</node></hierarchy>',
+  ].join('');
+
+  const assertAbsent = (text: string, label: string) => {
+    assert.ok(!text.includes(SECRET), `${label} must not contain ${SECRET}`);
+    assert.ok(!text.includes(SECRET_VARIANT), `${label} must not contain ${SECRET_VARIANT}`);
+  };
+
+  // Direct helper checks
+  assertAbsent(UiNodeFinder.redactInputFieldText(xml), 'redactInputFieldText');
+  const compact = UiNodeFinder.getCompactInspection(xml, PKG);
+  assertAbsent(JSON.stringify(compact), 'getCompactInspection');
+  assert.ok(compact.inputs.some((i) => i.label === 'search_box' && i.resourceIdSuffix === 'search_box'));
+  assert.ok(compact.inputs.some((i) => i.label === 'Text Field'));
+  assert.ok(compact.clickables.some((c) => c.label === 'compose_input' && c.resourceIdSuffix === 'compose_input'));
+  assert.ok(compact.clickables.some((c) => c.label === 'Save'));
+
+  const screenSummary = UiNodeFinder.getScreenSummary(xml, 10, PKG);
+  assertAbsent(screenSummary, 'getScreenSummary');
+  assert.ok(screenSummary.includes('search_box'));
+  assert.ok(screenSummary.includes('compose_input'));
+  assert.ok(screenSummary.includes('Save'));
+
+  for (const node of UiNodeFinder.parseNodes(xml, PKG)) {
+    assertAbsent(UiNodeFinder.getSafeDisplayLabel(node), 'getSafeDisplayLabel');
+  }
+
+  // Full MCP pipeline + error + friction.jsonl
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-desc-privacy-'));
+  FrictionLogger.setBaseDir(root);
+  const server = new Server({ name: 'desc-privacy-test', version: '1.0.0' }, { capabilities: { tools: {}, prompts: {} } });
+  const client = new Client({ name: 'desc-privacy-client', version: '1.0.0' });
+  t.after(async () => {
+    await client.close();
+    await server.close();
+    FrictionLogger.setBaseDir(path.resolve('.devgen', 'logs'));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const bridge = {
+    resolveActiveSerial: async () => 'desc-serial',
+    invalidateHierarchyCache: () => {},
+    getResolution: async () => ({ width: 1080, height: 1920 }),
+    getKeyboardState: async () => ({ isKeyboardOpen: false, keyboardHeight: 0, occludedY: 1920 }),
+    executeShell: async () => '',
+    dumpUiHierarchy: async () => `<hierarchy><node package="${PKG}" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]"/></hierarchy>`,
+    waitForScreenSettled: async () => ({
+      settledXml: xml,
+      settleLatencyMs: 12,
+      transitionOccurred: true,
+      settled: true,
+      settleEvidence: 'CONSECUTIVE_DUMPS_AGREED' as const,
+    }),
+    readScreenContext: async () => ({
+      xml,
+      treePackage: PKG,
+      foregroundPackage: PKG,
+      foregroundActivity: 'DescActivity',
+      consistent: true,
+      settled: true,
+      settleLatencyMs: 10,
+      settleEvidence: 'CONSECUTIVE_DUMPS_AGREED' as const,
+      hierarchyCapturedAt: Date.now(),
+    }),
+    getFocusedApp: async () => ({ packageName: PKG, activityName: 'DescActivity' }),
+  } as unknown as AdbBridge;
+  const application = Object.create(DevGenLiteMcpServer.prototype) as { registerHandlers(): void };
+  Object.assign(application, { server, bridge, touchEngine: new TouchEngine(bridge) });
+  application.registerHandlers();
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+
+  const insp = await client.callTool({ name: 'devgen_lite_inspect_screen', arguments: { targetPackage: PKG, fresh: true } });
+  const inspJson = JSON.stringify(insp);
+  assertAbsent(inspJson, 'devgen_lite_inspect_screen');
+  assert.ok(inspJson.includes('search_box'));
+  assert.ok(inspJson.includes('compose_input'));
+  assert.ok(inspJson.includes('Save'));
+
+  const wait = await client.callTool({ name: 'devgen_lite_wait_for_change', arguments: { maxWaitMs: 200 } });
+  assertAbsent(JSON.stringify(wait), 'devgen_lite_wait_for_change');
+
+  const notFound = await client.callTool({ name: 'devgen_lite_dispatch_gesture', arguments: { action: 'tap', targetLabel: 'MissingButton', targetPackage: PKG } });
+  assert.equal(notFound.isError, true);
+  assertAbsent(JSON.stringify(notFound), 'element-not-found error');
+  assertAbsent(fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8'), 'friction.jsonl');
 });
 
