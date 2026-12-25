@@ -34,6 +34,12 @@ Security reports are especially relevant for:
 **Out of scope / intentional design:**
 
 - DevGen Lite intentionally grants its connected local stdio MCP client access to observe the active Android screen and dispatch shell-UID (2000) interactions on authorized ADB devices. It provides no network listener, remote auth layer, or semantic safety screening of user-requested taps.
+
+## Crash Diagnostics & Logging Privacy
+
+- **Crash alerts (default):** `SubconsciousAnomalyRadar` returns allowlist-parsed summaries (`incidentId`, `classification`, `logTimestamp`, `packageName`, `exceptionType`, and up to 5 safe `class.method(File:line)` frames). Exception message text and raw Logcat excerpts are suppressed by default because MCP clients may be cloud-connected.
+- **Local raw excerpt opt-in:** `DEVGEN_INCLUDE_RAW_CRASH_EXCERPT=1` re-enables bounded raw Logcat excerpts (up to 4,000 chars) for local troubleshooting only. Do not enable it when connected to a remote/cloud MCP client.
+- **Friction journal (`friction.jsonl`):** Device serials are always pseudonymized (`device:<12-hex-sha256>` — deterministic pseudonymization for correlation, not irreversible anonymization). `targetPackage` and `APP_CRASH` `details` are omitted by default unless `DEVGEN_FRICTION_LOG_PACKAGES=1` is explicitly set (which may persist application identifiers and crash details to disk).
 - Precompiled first-party DEX helpers (`devgen.DevGenClip`, `devgen.DevGenInspect`, `devgen.DevGenPinch`) intentionally invoke Android shell-privileged internal APIs (`IClipboard`, `UiAutomation`, `IInputManager`). `DevGenInspect` calls `VMRuntime.setHiddenApiExemptions`. Their `.java` sources are not currently bundled in this repository (see [ARCHITECTURE.md](ARCHITECTURE.md)).
 - Tool failures, latency spikes, and logcat crash excerpts (up to 4,000 characters) are written locally to `DEVGEN_FRICTION_LOG_DIR` (or `.devgen/logs/friction.jsonl` under the launcher's working directory).
 

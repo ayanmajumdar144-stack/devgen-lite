@@ -1614,3 +1614,177 @@ test('P1 privacy: friction logs pseudonymize device serials and omit package/cra
   assert.ok(combinedStderr.includes(hashA1), 'crash radar stderr should include pseudonymized device tag');
 });
 
+test('P2 privacy: MCP crash alerts suppress raw logcat excerpts and sentinels by default while keeping safe structured diagnostics', async (t) => {
+  const TOKEN = 'PRIVATE_TOKEN_CRASH_839271';
+  const USER_TEXT = 'PRIVATE_USER_TEXT_927184';
+  const FILE_PATH = 'PRIVATE_FILE_PATH_731902';
+  const PKG = 'com.example.crashp2';
+  const RAW_SERIAL = 'SERIAL_P2_CRASH_001';
+  const javaCrash = [
+    `11-16 11:34:59.808 26997 26997 E AndroidRuntime: FATAL EXCEPTION: main`,
+    `11-16 11:34:59.808 26997 26997 E AndroidRuntime: Process: ${PKG}, PID: 26997`,
+    `11-16 11:34:59.808 26997 26997 E AndroidRuntime: java.lang.IllegalStateException: Auth failed token=${TOKEN} input=${USER_TEXT} path=/data/user/0/${FILE_PATH}/session.db`,
+    `11-16 11:34:59.808 26997 26997 E AndroidRuntime: \tat com.example.crashp2.MainActivity.onCreate(MainActivity.kt:42)`,
+    `11-16 11:34:59.808 26997 26997 E AndroidRuntime: \tat com.example.crashp2.BadFrame.load(/data/${FILE_PATH}/bad.kt:9)`,
+    `11-16 11:34:59.808 26997 26997 E AndroidRuntime: \tat android.app.Activity.performCreate(Activity.java:8595)`,
+    `11-16 11:34:59.808 26997 26997 E AndroidRuntime: Caused by: java.io.IOException: cannot open ${FILE_PATH}`,
+  ].join('\n');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-p2-privacy-'));
+  const prevRaw = process.env.DEVGEN_INCLUDE_RAW_CRASH_EXCERPT;
+  const prevPkg = process.env.DEVGEN_FRICTION_LOG_PACKAGES;
+  delete process.env.DEVGEN_INCLUDE_RAW_CRASH_EXCERPT;
+  delete process.env.DEVGEN_FRICTION_LOG_PACKAGES;
+  FrictionLogger.setBaseDir(root);
+  const stderrLines: string[] = [];
+  const origConsoleError = console.error;
+  console.error = (...args: unknown[]) => { stderrLines.push(args.map(String).join(' ')); };
+
+  t.after(() => {
+    console.error = origConsoleError;
+    if (prevRaw === undefined) delete process.env.DEVGEN_INCLUDE_RAW_CRASH_EXCERPT;
+    else process.env.DEVGEN_INCLUDE_RAW_CRASH_EXCERPT = prevRaw;
+    if (prevPkg === undefined) delete process.env.DEVGEN_FRICTION_LOG_PACKAGES;
+    else process.env.DEVGEN_FRICTION_LOG_PACKAGES = prevPkg;
+    FrictionLogger.setBaseDir(path.resolve('.devgen', 'logs'));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const assertNoCrashSentinels = (text: string, label: string) => {
+    assert.ok(!text.includes(TOKEN), `${label} must not contain token sentinel`);
+    assert.ok(!text.includes(USER_TEXT), `${label} must not contain user-text sentinel`);
+    assert.ok(!text.includes(FILE_PATH), `${label} must not contain file-path sentinel`);
+    assert.ok(!text.includes(RAW_SERIAL), `${label} must not contain raw serial`);
+  };
+
+  // 1. Actual serialized MCP response via tap (checkInteractionHealth / observeContactOutcome)
+  const server = new Server({ name: 'p2-privacy-test', version: '1.0.0' }, { capabilities: { tools: {}, prompts: {} } });
+  const client = new Client({ name: 'p2-privacy-client', version: '1.0.0' });
+  const xml = `<hierarchy><node package="${PKG}" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]"/></hierarchy>`;
+  const bridge = {
+    resolveActiveSerial: async () => RAW_SERIAL,
+    invalidateHierarchyCache: () => {},
+    getResolution: async () => ({ width: 1080, height: 1920 }),
+    executeShell: async (_serial: string, cmd: string) => (cmd.includes('logcat -d -b crash') ? javaCrash : ''),
+    readScreenContext: async () => ({
+      xml,
+      treePackage: PKG,
+      foregroundPackage: PKG,
+      foregroundActivity: 'MainActivity',
+      consistent: true,
+      settled: true,
+      settleLatencyMs: 10,
+      settleEvidence: 'CONSECUTIVE_DUMPS_AGREED' as const,
+    }),
+    getFocusedApp: async () => ({ packageName: PKG, activityName: 'MainActivity' }),
+  } as unknown as AdbBridge;
+  const application = Object.create(DevGenLiteMcpServer.prototype) as { registerHandlers(): void };
+  Object.assign(application, { server, bridge, touchEngine: new TouchEngine(bridge) });
+  application.registerHandlers();
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  try {
+    const res = await client.callTool({
+      name: 'devgen_lite_dispatch_gesture',
+      arguments: { action: 'tap', x: 100, y: 100, targetPackage: PKG, settle: false },
+    });
+    const serialized = JSON.stringify(res);
+    assert.equal(res.isError, undefined);
+    assertNoCrashSentinels(serialized, 'default MCP crash alert response');
+    assert.match(serialized, /APP_CRASH_OR_ANR/);
+    assert.match(serialized, /Incident ID: crash:[0-9a-f]{12}/);
+    assert.match(serialized, /JAVA_CRASH/);
+    assert.match(serialized, /11-16 11:34:59\.808/);
+    assert.match(serialized, /java\.lang\.IllegalStateException/);
+    assert.match(serialized, /MainActivity\.onCreate\(MainActivity\.kt:42\)/);
+    assert.match(serialized, /Message: \[REDACTED by default\]/);
+    assert.doesNotMatch(serialized, /BadFrame/);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+
+  // 2. friction.jsonl must not contain sentinels even when DEVGEN_FRICTION_LOG_PACKAGES=1
+  const journalDefault = fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8');
+  assertNoCrashSentinels(journalDefault, 'friction.jsonl default');
+  assertNoCrashSentinels(stderrLines.join('\n'), 'stderr default');
+
+  process.env.DEVGEN_FRICTION_LOG_PACKAGES = '1';
+  const alertWithPkgLog = await SubconsciousAnomalyRadar.inspectCrash(
+    { executeShell: async () => `${javaCrash}\n` } as unknown as AdbBridge,
+    'serial-p2-pkg-optin',
+    PKG
+  );
+  assert.ok(alertWithPkgLog);
+  assert.equal(alertWithPkgLog.diagnostic?.rawExcerptIncluded, false);
+  assertNoCrashSentinels(JSON.stringify(alertWithPkgLog), 'inspectCrash with package logging only');
+
+  // 3. ANR and native crash classification stay safe and leak-free
+  const anrLog = `11-16 12:00:01.123 100 100 E ActivityManager: ANR in ${PKG} (${PKG}/.MainActivity)\nReason: ${USER_TEXT} ${TOKEN} /data/${FILE_PATH}`;
+  const anrAlert = await SubconsciousAnomalyRadar.inspectCrash(
+    { executeShell: async () => anrLog } as unknown as AdbBridge,
+    'serial-p2-anr',
+    PKG
+  );
+  assert.equal(anrAlert?.diagnostic?.classification, 'ANR');
+  assert.equal(anrAlert?.diagnostic?.exceptionType, 'ANR');
+  assertNoCrashSentinels(JSON.stringify(anrAlert), 'ANR alert default');
+
+  const nativeLog = `11-16 12:01:02.456 200 200 F libc: Fatal signal 11 (SIGSEGV), code 1, fault addr 0x0 in tid 200 (${PKG})\n#00 pc 0x1234 /data/${FILE_PATH}/${TOKEN}`;
+  const nativeAlert = await SubconsciousAnomalyRadar.inspectCrash(
+    { executeShell: async () => nativeLog } as unknown as AdbBridge,
+    'serial-p2-native',
+    PKG
+  );
+  assert.equal(nativeAlert?.diagnostic?.classification, 'NATIVE_CRASH');
+  assert.match(nativeAlert?.diagnostic?.exceptionType ?? '', /SIGSEGV/);
+  assertNoCrashSentinels(JSON.stringify(nativeAlert), 'native crash alert default');
+
+  // 4. Explicit local opt-in DEVGEN_INCLUDE_RAW_CRASH_EXCERPT=1 works only when enabled
+  process.env.DEVGEN_INCLUDE_RAW_CRASH_EXCERPT = '1';
+  const rawOptInAlert = await SubconsciousAnomalyRadar.inspectCrash(
+    { executeShell: async () => javaCrash } as unknown as AdbBridge,
+    'serial-p2-raw-optin',
+    PKG
+  );
+  assert.equal(rawOptInAlert?.diagnostic?.rawExcerptIncluded, true);
+  assert.equal(rawOptInAlert?.diagnostic?.messageRedacted, false);
+  assert.match(rawOptInAlert?.details ?? '', /\[Raw local excerpt — DEVGEN_INCLUDE_RAW_CRASH_EXCERPT=1\]/);
+  assert.ok(rawOptInAlert?.details.includes(TOKEN));
+});
+
+test('Phase 4 review: redactInputFieldText handles quoted >, single quotes, escaped entities, Unicode, and multiline values', () => {
+  const cases = [
+    {
+      name: 'literal > inside double-quoted attribute',
+      xml: '<hierarchy><node class="android.widget.EditText" text="a > SECRET_GT" bounds="[0,0][100,50]"/><node class="android.widget.Button" text="OK" bounds="[0,60][100,100]"/></hierarchy>',
+      forbidden: 'SECRET_GT',
+      preserved: 'text="OK"',
+    },
+    {
+      name: 'single-quoted text and matching content-desc',
+      xml: "<hierarchy><node class='android.widget.EditText' text='SECRET_SQ' content-desc='SECRET_SQ' bounds='[0,0][100,50]'/></hierarchy>",
+      forbidden: 'SECRET_SQ',
+      preserved: "text='[REDACTED]'",
+    },
+    {
+      name: 'XML-escaped entities',
+      xml: '<hierarchy><node class="android.widget.EditText" text="SECRET&quot;&gt;&amp;VAL" bounds="[0,0][100,50]"/></hierarchy>',
+      forbidden: 'SECRET',
+      preserved: 'text="[REDACTED]"',
+    },
+    {
+      name: 'Unicode and multiline text',
+      xml: '<hierarchy><node class="android.widget.EditText" text="বাংলা 🔒 SECRET_UNI\nline2" bounds="[0,0][100,50]"/></hierarchy>',
+      forbidden: 'SECRET_UNI',
+      preserved: 'text="[REDACTED]"',
+    },
+  ];
+  for (const c of cases) {
+    const out = UiNodeFinder.redactInputFieldText(c.xml);
+    assert.ok(!out.includes(c.forbidden), `${c.name}: must redact ${c.forbidden}`);
+    assert.ok(out.includes(c.preserved), `${c.name}: must preserve ${c.preserved}`);
+  }
+});
+

@@ -57,8 +57,9 @@ export class FrictionLogger {
   }
 
   /**
-   * Produces a stable, non-reversible correlation tag for a device serial so raw hardware
-   * identifiers are not persisted to friction logs or stderr diagnostics by default.
+   * Produces a deterministic SHA-256 pseudonym for a device serial (not irreversible anonymization,
+   * because short hardware serials can be low-entropy) so raw serials are not persisted to friction
+   * logs or stderr diagnostics by default. The 12-hex prefix (48 bits) is sized for local correlation.
    */
   static pseudonymizeSerial(serial: string | undefined): string | undefined {
     if (!serial) return undefined;

@@ -531,32 +531,37 @@ export class UiNodeFinder {
    */
   static redactInputFieldText(xml: string, replacement: string = '[REDACTED]'): string {
     if (!xml) return xml;
-    const readAttr = (attrs: string, name: string): string | undefined => {
-      const m = new RegExp(`\\b${name}="([^"]*)"`).exec(attrs);
-      return m ? m[1] : undefined;
+    const readAttr = (attrs: string, name: string): { quote: string; value: string } | undefined => {
+      const m = new RegExp(`\\b${name}=("([^"]*)"|'([^']*)')`).exec(attrs);
+      if (!m) return undefined;
+      return m[2] !== undefined ? { quote: '"', value: m[2] } : { quote: "'", value: m[3] };
     };
     const isModernFocusedText = (attrs: string): boolean => {
-      if (readAttr(attrs, 'focused') !== 'true') return false;
-      const cls = readAttr(attrs, 'class') || '';
+      if (readAttr(attrs, 'focused')?.value !== 'true') return false;
+      const cls = readAttr(attrs, 'class')?.value || '';
       return (
         !/(Button|Image|CheckBox|Switch|RadioButton|SeekBar|ProgressBar|ScrollView|RecyclerView|ListView)/i.test(cls) &&
         /(View|TextView)$/i.test(cls)
       );
     };
 
-    return xml.replace(/<node\b([^>]*?)(\s*\/?>)/g, (full, attrs: string, close: string) => {
-      const cls = readAttr(attrs, 'class') || '';
-      const isPassword = readAttr(attrs, 'password') === 'true';
+    // Quote-aware node matcher: permits '>' inside quoted attribute values (e.g. text="a > secret").
+    return xml.replace(/<node\b((?:[^"'>]|"[^"]*"|'[^']*')+?)(\s*\/?>)/g, (full, attrs: string, close: string) => {
+      const cls = readAttr(attrs, 'class')?.value || '';
+      const isPassword = readAttr(attrs, 'password')?.value === 'true';
       const isSensitiveNode = isPassword || TEXT_INPUT_CLASS_REGEX.test(cls) || isModernFocusedText(attrs);
       if (!isSensitiveNode) return full;
 
-      const textVal = readAttr(attrs, 'text');
-      if (!textVal) return full;
+      const textAttr = readAttr(attrs, 'text');
+      if (!textAttr || !textAttr.value) return full;
 
-      let updated = attrs.replace(/\btext="[^"]*"/, `text="${replacement}"`);
-      const descVal = readAttr(attrs, 'content-desc');
-      if (descVal && descVal === textVal) {
-        updated = updated.replace(/\bcontent-desc="[^"]*"/, `content-desc="${replacement}"`);
+      let updated = attrs.replace(/\btext=("[^"]*"|'[^']*')/, `text=${textAttr.quote}${replacement}${textAttr.quote}`);
+      const descAttr = readAttr(attrs, 'content-desc');
+      if (descAttr && descAttr.value && descAttr.value === textAttr.value) {
+        updated = updated.replace(
+          /\bcontent-desc=("[^"]*"|'[^']*')/,
+          `content-desc=${descAttr.quote}${replacement}${descAttr.quote}`
+        );
       }
       return `<node${updated}${close}`;
     });
