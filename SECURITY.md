@@ -2,12 +2,13 @@
 
 ## Supported Versions
 
-No formal versioned GitHub Release or Git tag has been published yet. Security fixes target the latest commit on the `main` branch.
+Security fixes target the latest `1.0.x` release and the latest commit on the `main` branch.
 
 | Branch / Version | Supported |
 | --- | --- |
 | `main` (latest commit) | Yes |
-| Older commits / untagged snapshots | No |
+| `1.0.x` (latest release) | Yes |
+| Older commits / superseded releases | No |
 
 ## Reporting a Vulnerability
 

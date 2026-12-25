@@ -501,7 +501,10 @@ export class MotionPhysicsEngine {
     finalPixelDiffPercent: number
   ): MotionPhysicsReading {
     const frameLabel = `${sampledFrames} sampled frame${sampledFrames === 1 ? '' : 's'}`;
-    const insufficientNote = sampledFrames < 2 ? 'insufficient temporal evidence from ' : '';
+    const evidenceClause =
+      sampledFrames < 2
+        ? `(insufficient temporal evidence: ${frameLabel})`
+        : `from ${frameLabel}`;
     return {
       curveType: 'INSTANT',
       durationMs: totalDurationMs,
@@ -517,8 +520,7 @@ export class MotionPhysicsEngine {
       samplePoints,
       summary:
         `Frame difference remained at ${finalPixelDiffPercent.toFixed(2)}% across ` +
-        `${totalDurationMs}ms elapsed, so no interpolation curve was measurable from ` +
-        `${insufficientNote}${frameLabel}.`,
+        `${totalDurationMs}ms elapsed, so no interpolation curve was measurable ${evidenceClause}.`,
     };
   }
 
