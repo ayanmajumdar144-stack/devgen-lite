@@ -1,0 +1,1289 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { test } from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { AdbBridge } from '../device/adb-bridge.js';
+import { DevGenLiteMcpServer } from '../mcp/server.js';
+import { assertTestRequestAllowed, OBSERVATION_TOOLS } from './mcp-test-policy.js';
+import { INTERACTION_SMOKE_REQUESTS, OBSERVATION_SMOKE_REQUESTS } from './mcp-smoke-plan.js';
+import { FrictionLogger } from '../mcp/friction-logger.js';
+import { TouchEngine } from '../touch/touch-engine.js';
+import { DexDeployer } from '../touch/dex-deployer.js';
+import { SubconsciousAnomalyRadar } from '../device/crash-radar.js';
+import type { ServerContext } from '../mcp/handlers/handler-context.js';
+import { formatRadarAlert } from '../mcp/handlers/handler-context.js';
+import { handleTouchTool } from '../mcp/handlers/touch-handlers.js';
+import { UiNodeFinder } from '../touch/ui-node-finder.js';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
+import type { ScreenContext } from '../types/device.js';
+import { createInspectionEvidence, formatInspectionEvidence, INSPECTION_OUTPUT_SCHEMA } from '../mcp/handlers/inspection-evidence.js';
+
+for (const scenario of ['normal', 'unknown-time', 'invalid-time', 'future-time', 'inconsistent', 'foreign', 'settling', 'probe-failure', 'optional-success', 'optional-failure']) {
+  test(`MCP inspection evidence preserves observation boundaries (${scenario})`, async (t) => {
+    const pkg = 'com.example.inspection';
+    const context: ScreenContext = {
+      xml: `<hierarchy><node package="${pkg}" text="Open" class="android.widget.Button" clickable="true" bounds="[0,0][100,100]"/></hierarchy>`,
+      treePackage: pkg, foregroundPackage: pkg, foregroundActivity: 'Main', consistent: scenario !== 'inconsistent',
+      ...(scenario === 'settling' ? { settled: false } : {}),
+      hierarchyCapturedAt: scenario === 'unknown-time' ? undefined : scenario === 'invalid-time' ? NaN : scenario === 'future-time' ? Date.now() + 100000 : Date.now() - 1000,
+    };
+    const server = new Server({ name: 'inspection-test', version: '1' }, { capabilities: { tools: {}, prompts: {} } });
+    const client = new Client({ name: 'inspection-client', version: '1' });
+    t.after(async () => { await client.close(); await server.close(); });
+    const application = Object.create(DevGenLiteMcpServer.prototype) as { registerHandlers(): void };
+    Object.assign(application, {
+      server, bridge: {
+        resolveActiveSerial: async () => 'inspection-device', readScreenContext: async () => context,
+        getKeyboardState: async () => {
+          if (scenario === 'probe-failure') throw new Error('Keyboard probe failed');
+          return { isKeyboardOpen: false, keyboardHeight: 0, occludedY: null };
+        },
+      },
+            motionTracker: {
+        inspectVisualIcons: async () => {
+          if (scenario === 'optional-failure') throw new Error('Icon probe failed');
+          return { icons: [], totalFound: 0 };
+        },
+        detectLayoutShift: async () => {
+          if (scenario === 'optional-failure') throw new Error('Shift probe failed');
+          return { hasLayoutShift: false, sampleWindowMs: 600, maxShiftPx: 0, risk: 'NONE' };
+        },
+      },
+    });
+    application.registerHandlers();
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await server.connect(st); await client.connect(ct);
+    const registration = (await client.listTools()).tools.find(tool => tool.name === 'devgen_lite_inspect_screen');
+    assert.deepEqual(registration?.outputSchema, INSPECTION_OUTPUT_SCHEMA);
+    const optional = scenario.startsWith('optional-');
+    const result = await client.callTool({ name: 'devgen_lite_inspect_screen', arguments: { includeIcons: optional, trackLayoutShift: optional, ...(scenario === 'foreign' ? { targetPackage: 'com.other' } : {}) } });
+    assert.notEqual(result.isError, true);
+    const evidence = result.structuredContent as unknown as ReturnType<typeof createInspectionEvidence>;
+    assert.equal(new AjvJsonSchemaValidator().getValidator(registration!.outputSchema!)(evidence).valid, true);
+    const text = (result.content as Array<{ type: string; text?: string }>)[0].text!;
+    assert.equal(text, formatInspectionEvidence(evidence));
+    assert.equal(evidence.deviceSerial, 'inspection-device');
+    assert.equal(evidence.identity.consistent, context.consistent);
+    assert.equal(evidence.identity.targetMatch, scenario === 'inconsistent' ? 'UNCONFIRMED' : scenario === 'foreign' ? 'MISMATCH' : 'MATCH');
+    assert.equal(evidence.hierarchy.capturedAt, ['unknown-time', 'invalid-time', 'future-time'].includes(scenario) ? null : context.hierarchyCapturedAt);
+    assert.equal(evidence.hierarchy.freshness, 'NOT_VERIFIED');
+    assert.equal(evidence.hierarchy.settling, scenario === 'settling' ? 'STILL_SETTLING' : 'NOT_MEASURED');
+    assert.equal(evidence.measurements.keyboard.status, scenario === 'probe-failure' ? 'UNAVAILABLE' : 'AVAILABLE');
+    assert.equal(evidence.measurements.sourceTextMatches.status, 'UNAVAILABLE');
+    for (const name of ['icons', 'layoutShift'] as const) {
+      assert.equal(evidence.measurements[name].status, !optional ? 'NOT_REQUESTED' : scenario === 'optional-failure' ? 'UNAVAILABLE' : 'AVAILABLE');
+    }
+    assert.match(text, /not device render time/);
+    assert.match(text, /Defect, compliance and intended user outcome: NOT_VERIFIED/);
+    const invalid = structuredClone(evidence);
+    invalid.measurements.keyboard = { status: 'AVAILABLE', data: null, reason: 'failed' } as never;
+    assert.equal(new AjvJsonSchemaValidator().getValidator(INSPECTION_OUTPUT_SCHEMA)(invalid).valid, false);
+  });
+}
+
+test('inspection evidence reports read provenance and settle evidence without guessing', () => {
+  const pkg = 'com.example.provenance';
+  const context: ScreenContext = {
+    xml: `<hierarchy><node package="${pkg}" text="Open" class="android.widget.Button" clickable="true" bounds="[0,0][100,100]"/></hierarchy>`,
+    treePackage: pkg, foregroundPackage: pkg, foregroundActivity: 'Main', consistent: true,
+    hierarchyCapturedAt: Date.now() - 500,
+  };
+  const measurements: Parameters<typeof createInspectionEvidence>[3] = {
+    hierarchyDerived: { status: 'UNAVAILABLE', data: null, reason: 'Not requested' },
+    contactHistory: { status: 'UNAVAILABLE', data: null, reason: 'Stateless bridge' },
+    sourceTextMatches: { status: 'UNAVAILABLE', data: null, reason: 'Disabled' },
+    keyboard: { status: 'UNAVAILABLE', data: null, reason: 'Not requested' },
+    icons: { status: 'NOT_REQUESTED', data: null, reason: 'Not requested' },
+    layoutShift: { status: 'NOT_REQUESTED', data: null, reason: 'Not requested' },
+  };
+
+  const live = createInspectionEvidence('provenance-device', context, pkg, measurements, []);
+  assert.equal(live.hierarchy.readProvenance, 'LIVE_READ',
+    'A read that declares no reuse is reported as a live bridge dump rather than undefined');
+
+  const reused = createInspectionEvidence(
+    'provenance-device', { ...context, readProvenance: 'REUSED_SETTLED_READ' }, pkg, measurements, []
+  );
+  assert.equal(reused.hierarchy.readProvenance, 'REUSED_SETTLED_READ', 'A reused tree must declare itself');
+  assert.equal(new AjvJsonSchemaValidator().getValidator(INSPECTION_OUTPUT_SCHEMA)(reused).valid, true);
+
+  assert.equal(live.hierarchy.settleEvidence, undefined, 'A read without a settle watch reports no settle evidence');
+  const settled = createInspectionEvidence('provenance-device',
+    { ...context, settled: true, settleEvidence: 'SINGLE_CHANGE_AFTER_400MS' }, pkg, measurements, []);
+  assert.equal(settled.hierarchy.settleEvidence, 'SINGLE_CHANGE_AFTER_400MS',
+    'The inspection reports how the settle verdict was reached');
+  assert.equal(new AjvJsonSchemaValidator().getValidator(INSPECTION_OUTPUT_SCHEMA)(settled).valid, true);
+});
+
+test('devgen_lite_inspect_screen reuses a fresh settled read instead of dumping the same screen again', async (t) => {
+  const pkg = 'com.example.reuse';
+  const served: ScreenContext = {
+    xml: `<hierarchy><node package="${pkg}" text="Deck" class="android.widget.Button" clickable="true" bounds="[0,0][100,100]"/></hierarchy>`,
+    treePackage: pkg, foregroundPackage: pkg, foregroundActivity: 'MemoDesk', consistent: true,
+    settled: true, settleLatencyMs: 1400, hierarchyCapturedAt: Date.now() - 400,
+  };
+  let hierarchyReads = 0;
+  const server = new Server({ name: 'reuse-test', version: '1' }, { capabilities: { tools: {}, prompts: {} } });
+  const client = new Client({ name: 'reuse-client', version: '1' });
+  t.after(async () => { await client.close(); await server.close(); });
+  const application = Object.create(DevGenLiteMcpServer.prototype) as {
+    registerHandlers(): void;
+    recordSettledFreshness(serial: string, context: ScreenContext): void;
+  };
+  Object.assign(application, {
+    server,
+    bridge: {
+      resolveActiveSerial: async () => 'reuse-device',
+      readScreenContext: async () => { hierarchyReads++; return served; },
+      getKeyboardState: async () => ({ isKeyboardOpen: false, keyboardHeight: 0, occludedY: null }),
+    },
+  });
+  application.registerHandlers();
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  await server.connect(st); await client.connect(ct);
+
+  const cold = await client.callTool({ name: 'devgen_lite_inspect_screen', arguments: {} });
+  assert.notEqual(cold.isError, true);
+  assert.equal(hierarchyReads, 1, 'A cold freshness cache must still take exactly one live hierarchy read');
+  const coldText = (cold.content as Array<{ type: string; text?: string }>)[0].text!;
+  assert.doesNotMatch(coldText, /REUSED_SETTLED_READ/, 'A live read must not present itself as a reused read');
+
+  // A settled post-contact read from this session stands in for what the freshness window holds.
+  application.recordSettledFreshness('reuse-device', served);
+  const warm = await client.callTool({ name: 'devgen_lite_inspect_screen', arguments: {} });
+  assert.notEqual(warm.isError, true);
+  assert.equal(hierarchyReads, 1, 'A fresh settled read must be reused instead of dumping the screen again');
+  const warmText = (warm.content as Array<{ type: string; text?: string }>)[0].text!;
+  assert.match(warmText, /Hierarchy provenance: REUSED_SETTLED_READ/);
+  const warmEvidence = warm.structuredContent as unknown as ReturnType<typeof createInspectionEvidence>;
+  assert.equal(warmEvidence.hierarchy.settling, 'SETTLED');
+  assert.equal(new AjvJsonSchemaValidator().getValidator(INSPECTION_OUTPUT_SCHEMA)(warmEvidence).valid, true);
+});
+
+for (const tool of ['devgen_tap', 'devgen_input_text']) {
+  for (const scenario of ['unavailable', 'missing', 'conflict', 'moving', 'foreign', 'read', 'not-confirmed', 'observe-failure', ...(tool === 'devgen_tap' ? ['not-requested'] : [])]) {
+    test(`${tool} separates dispatch and post-action evidence (${scenario})`, async () => {
+      const pkg = 'com.example.outcomes';
+      const context: ScreenContext = {
+        xml: `<hierarchy><node package="${pkg}" text="Save" clickable="true" bounds="[0,0][100,100]"/></hierarchy>`,
+        treePackage: pkg, foregroundPackage: pkg, foregroundActivity: 'Main', consistent: true, settled: true,
+      };
+      let actions = 0;
+      const dispatch = async () => {
+        actions++;
+        return { success: scenario !== 'not-confirmed', durationMs: 1, target: { x: 50, y: 50 }, sourceTreeXml: context.xml, details: 'Input observation: EXACT_MATCH — field evidence only' };
+      };
+      const ctx = {
+        bridge: { resolveActiveSerial: async () => 'outcome-device', executeShell: async () => '' },
+        resolveTargetPackage: () => pkg,
+        readInteractionSource: async () => context,
+        invalidateSettledFreshness: () => {},
+        checkInteractionHealth: async () => '',
+        touchEngine: { tap: dispatch, tapElement: dispatch, inputText: dispatch },
+        observeContactOutcome: async () => {
+          if (scenario === 'unavailable' || scenario === 'observe-failure') throw new Error('Injected post-read failure');
+          return {
+            postContext: scenario === 'missing' ? undefined : { ...context,
+              consistent: scenario !== 'conflict', settled: scenario !== 'moving',
+              foregroundPackage: scenario === 'foreign' ? 'com.foreign' : pkg,
+            },
+            settleNote: '', postReadProblem: '', driftAlert: '', anomaly: null,
+          };
+        },
+      } as unknown as ServerContext;
+      const result = await handleTouchTool(ctx, tool, { x: 50, y: 50, text: 'Save', ...(scenario === 'not-requested' ? { settle: false } : {}) });
+      assert.equal(actions, 1);
+      const text = result!.content.find(item => item.type === 'text')!.text!;
+      const post = scenario === 'not-requested' ? 'NOT_REQUESTED'
+        : ['unavailable', 'missing', 'observe-failure'].includes(scenario) ? 'UNAVAILABLE'
+        : ['conflict', 'moving', 'foreign'].includes(scenario) ? 'UNCONFIRMED' : 'READ';
+      assert.ok(text.includes(`Action Dispatch: ${scenario === 'not-confirmed' ? 'NOT_CONFIRMED' : 'DISPATCHED'}`));
+      assert.ok(text.includes(`Post-action Observation: ${post}`));
+      assert.match(text, /Intended User Outcome: NOT_VERIFIED/);
+      assert.doesNotMatch(text, /No-Op Tap|produced 0% state mutation/);
+      if (tool === 'devgen_input_text') assert.match(text, /EXACT_MATCH/);
+    });
+  }
+}
+
+for (const settle of [false, true]) {
+  test(`hierarchy capture time survives context acquisition and cache reuse (settle=${settle})`, async () => {
+    const bridge = new AdbBridge();
+    const pkg = 'com.example.timestamps';
+    const xml = `<hierarchy><node package="${pkg}" text="Open" bounds="[0,0][100,100]"/></hierarchy>`;
+    let dumps = 0;
+    bridge.executeShell = async (_serial, command) => {
+      assert.ok(command.startsWith('uiautomator dump'));
+      dumps++;
+      return xml;
+    };
+    bridge.getFocusedApp = async () => ({ packageName: pkg, activityName: 'Main' });
+    const before = Date.now();
+    const first = await bridge.readScreenContext('time-device', { settle });
+    assert.ok(first.hierarchyCapturedAt !== undefined);
+    assert.ok(first.hierarchyCapturedAt >= before && first.hierarchyCapturedAt <= Date.now());
+    const count = dumps;
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const cached = await bridge.readScreenContext('time-device');
+    assert.equal(dumps, count);
+    assert.equal(cached.hierarchyCapturedAt, first.hierarchyCapturedAt);
+
+    bridge.invalidateHierarchyCache('time-device');
+    const refreshed = await bridge.readScreenContext('time-device');
+    assert.equal(dumps, count + 1);
+    assert.ok(refreshed.hierarchyCapturedAt! > first.hierarchyCapturedAt);
+  });
+}
+
+test('hierarchy timestamps remain device-scoped and survive foreground identity retry', async () => {
+  const bridge = new AdbBridge();
+  const pkg = 'com.example.timestamps';
+  bridge.executeShell = async () => `<hierarchy><node package="${pkg}"/></hierarchy>`;
+  let focusReads = 0;
+  bridge.getFocusedApp = async () => ({ packageName: focusReads++ === 0 ? 'com.foreign' : pkg, activityName: 'Main' });
+  const first = await bridge.readScreenContext('first-device', { settle: true });
+  assert.equal(first.consistent, true);
+  assert.equal(focusReads, 2);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const second = await bridge.readScreenContext('second-device');
+  assert.ok(second.hierarchyCapturedAt! > first.hierarchyCapturedAt!);
+  const cachedFirst = await bridge.readScreenContext('first-device');
+  assert.equal(cachedFirst.hierarchyCapturedAt, first.hierarchyCapturedAt);
+});
+
+test('a hierarchy override without capture provenance does not inherit a cached timestamp', async () => {
+  const bridge = new AdbBridge();
+  const pkg = 'com.example.timestamps';
+  const xml = `<hierarchy><node package="${pkg}"/></hierarchy>`;
+  bridge.executeShell = async () => xml;
+  bridge.getFocusedApp = async () => ({ packageName: pkg, activityName: 'Main' });
+  const original = await bridge.readScreenContext('time-device');
+  assert.ok(original.hierarchyCapturedAt !== undefined);
+  bridge.dumpUiHierarchy = async () => xml;
+  const untracked = await bridge.readScreenContext('time-device');
+  assert.equal(untracked.hierarchyCapturedAt, undefined);
+});
+
+test('fallback hierarchy time excludes subsequent cleanup and foreground probes', async () => {
+  const bridge = new AdbBridge();
+  const pkg = 'com.example.timestamps';
+  let dumps = 0;
+  let cleanupCompletedAt = 0;
+  bridge.executeShell = async (_serial, command) => {
+    if (command.startsWith('uiautomator dump')) {
+      if (dumps++ === 0) return 'No hierarchy';
+      return `<hierarchy><node package="${pkg}"/></hierarchy>`;
+    }
+    assert.ok(command.startsWith('rm -f'));
+    await new Promise(resolve => setTimeout(resolve, 10));
+    cleanupCompletedAt = Date.now();
+    return '';
+  };
+  bridge.getFocusedApp = async () => ({ packageName: pkg, activityName: 'Main' });
+  const context = await bridge.readScreenContext('time-device');
+  assert.equal(dumps, 2);
+  assert.ok(context.hierarchyCapturedAt! < cleanupCompletedAt);
+});
+
+test('settle timeout preserves only the supplied baseline capture time', async () => {
+  const bridge = new AdbBridge();
+  const xml = '<hierarchy/>';
+  const timestamp = Date.now();
+  bridge.dumpUiHierarchy = async () => { throw new Error('No dump expected after budget expires'); };
+  const clock = Date.now;
+  let calls = 0;
+  Date.now = () => timestamp + (calls++ < 2 ? 0 : 1000);
+  try {
+    const result = await bridge.waitForScreenSettled('time-device', xml, 100, { serial: 'time-device', xml, timestamp });
+    assert.equal(result.settled, false);
+    assert.equal(result.settleEvidence, 'BUDGET_EXHAUSTED');
+    assert.equal(result.hierarchyCapturedAt, timestamp);
+  } finally {
+    Date.now = clock;
+  }
+});
+
+for (const scenario of ['combined', 'conflict', 'ambiguous', 'foreign', 'class-only', 'description', 'alias'] as const) {
+  test(`tap selectors resolve live conjunctive matches (${scenario})`, async () => {
+    const pkg = 'com.example.selectors';
+    const xml = `<hierarchy>
+      <node package="${pkg}" text="Save" content-desc="Primary" resource-id="${pkg}:id/first" class="android.widget.Button" clickable="true" bounds="[10,10][90,90]"/>
+      <node package="${pkg}" text="Save" content-desc="Secondary" resource-id="${pkg}:id/second" class="android.widget.ImageButton" clickable="true" bounds="[110,10][190,90]"/>
+      <node package="com.foreign" text="Save" resource-id="com.foreign:id/foreign" bounds="[210,10][290,90]"/>
+    </hierarchy>`;
+    const contacts: number[][] = [];
+    const ctx = {
+      bridge: { resolveActiveSerial: async () => 'selector-device' },
+      resolveTargetPackage: () => pkg,
+      readInteractionSource: async () => ({ xml, foregroundPackage: pkg, consistent: true }),
+      invalidateSettledFreshness: () => {},
+      checkInteractionHealth: async () => '',
+      touchEngine: { tap: async (x: number, y: number) => {
+        contacts.push([x, y]);
+        return { success: true, target: { x, y }, durationMs: 1 };
+      } },
+    } as unknown as ServerContext;
+    const selectors: Record<string, unknown> = scenario === 'combined'
+      ? { targetLabel: 'Save', resourceId: 'second', className: 'ImageButton', desc: 'Secondary' }
+      : scenario === 'conflict' ? { targetLabel: 'Save', resourceId: 'first', desc: 'Secondary' }
+      : scenario === 'ambiguous' ? { targetLabel: 'Save' }
+      : scenario === 'foreign' ? { resourceId: 'foreign' }
+      : scenario === 'class-only' ? { className: 'ImageButton' }
+      : scenario === 'description' ? { targetLabel: 'Secondary' }
+      : { text: 'Save', resourceId: 'second' };
+    const invoke = () => handleTouchTool(ctx, 'devgen_tap', { ...selectors, settle: false });
+    if (scenario === 'conflict' || scenario === 'foreign' || scenario === 'ambiguous') {
+      await assert.rejects(invoke, scenario === 'ambiguous' ? /Ambiguous tap selector/ : /not found/);
+      assert.deepEqual(contacts, []);
+    } else {
+      await invoke();
+      assert.deepEqual(contacts, [[150, 50]]);
+    }
+  });
+}
+
+for (const scenario of ['selector', 'selector-fallback', 'coordinates', 'feedback'] as const) {
+  test(`tap reuses its lookup context as the observation baseline (${scenario})`, async () => {
+    const pkg = 'com.example.reuse';
+    const source = {
+      xml: `<hierarchy><node package="${pkg}" text="Save" clickable="true" bounds="[10,10][90,90]"/></hierarchy>`,
+      foregroundPackage: pkg,
+      foregroundActivity: `${pkg}.MainActivity`,
+      consistent: true,
+      settled: true,
+    };
+    let sourceReads = 0;
+    let fallbackReads = 0;
+    let observations = 0;
+    let contacts = 0;
+    const ctx = {
+      bridge: {
+        resolveActiveSerial: async () => 'reuse-device',
+        readScreenContext: async () => { fallbackReads++; return source; },
+      },
+      resolveTargetPackage: () => pkg,
+      readInteractionSource: async (_serial: string, _packageName?: string, requireSettled = true) => {
+        sourceReads++;
+        assert.equal(sourceReads, 1, 'The pre-action context must only be requested once');
+        assert.equal(requireSettled, scenario !== 'coordinates');
+        return scenario === 'selector-fallback' ? undefined : source;
+      },
+      invalidateSettledFreshness: () => {},
+      checkInteractionHealth: async () => '',
+      observeContactOutcome: async (_serial: string, options: { baselineXml?: string }) => {
+        observations++;
+        assert.equal(options.baselineXml, source.xml);
+        return { settleNote: '', driftAlert: '', anomaly: null };
+      },
+      touchEngine: { tap: async (x: number, y: number) => {
+        contacts++;
+        return { success: true, target: { x, y }, durationMs: 1 };
+      } },
+      motionTracker: { tapWithFeedback: async () => {
+        contacts++;
+        return { feedbackDetected: false, diffPercent: 0, coordinate: { x: 50, y: 50 }, postBase64: '', latencyMs: 1 };
+      } },
+    } as unknown as ServerContext;
+    await handleTouchTool(ctx, 'devgen_tap', scenario === 'coordinates'
+      ? { x: 50, y: 50 }
+      : { targetLabel: 'Save', inspectFeedback: scenario === 'feedback' });
+    assert.equal(sourceReads, 1);
+    assert.equal(fallbackReads, scenario === 'selector-fallback' ? 1 : 0);
+    assert.equal(observations, 1);
+    assert.equal(contacts, 1);
+  });
+}
+
+for (const requireSettled of [false, true]) {
+  test(`interaction source preserves baseline settlement evidence (${requireSettled})`, async () => {
+    const server = Object.create(DevGenLiteMcpServer.prototype) as DevGenLiteMcpServer;
+    const source = {
+      xml: '<hierarchy/>', foregroundPackage: 'com.example.baseline', treePackage: 'com.example.baseline',
+      foregroundActivity: 'MainActivity', consistent: true,
+      ...(requireSettled ? { settled: true } : {}),
+    };
+    let reads = 0;
+    server.bridge = {
+      readScreenContext: async (_serial: string, options: { settle: boolean }) => {
+        reads++;
+        assert.equal(options.settle, requireSettled);
+        return source;
+      },
+    } as unknown as AdbBridge;
+    const read = await server.readInteractionSource('baseline-device', source.foregroundPackage, requireSettled);
+    assert.equal(read?.foregroundPackage, source.foregroundPackage);
+    assert.equal(read?.readProvenance, 'LIVE_READ', 'A baseline taken from the device is reported as a live read');
+    assert.equal(server.getSettledFreshness('baseline-device', source.foregroundPackage), requireSettled ? source : undefined);
+    if (requireSettled) {
+      const reused = await server.readInteractionSource('baseline-device', source.foregroundPackage, false);
+      assert.equal(reused?.foregroundPackage, source.foregroundPackage);
+      assert.equal(reused?.readProvenance, 'REUSED_SETTLED_READ', 'A reused settled baseline must declare itself');
+      assert.equal(reads, 1, 'Fresh settled evidence must be reused without another device read');
+    } else {
+      assert.equal(read?.settled, undefined, 'A single baseline read must not claim settlement');
+    }
+  });
+}
+
+test('coordinate baseline read failure does not block delivery', async () => {
+  const server = Object.create(DevGenLiteMcpServer.prototype) as DevGenLiteMcpServer;
+  server.bridge = { readScreenContext: async () => { throw new Error('Read failed'); } } as unknown as AdbBridge;
+  assert.equal(await server.readInteractionSource('failed-device', undefined, false), undefined);
+});
+
+test('a reused settled baseline is disclosed in contact evidence', async () => {
+  const pkg = 'com.example.provenance';
+  const context: ScreenContext = {
+    xml: `<hierarchy><node package="${pkg}" text="Save" clickable="true" bounds="[0,0][100,100]"/></hierarchy>`,
+    treePackage: pkg, foregroundPackage: pkg, foregroundActivity: 'Main', consistent: true, settled: true,
+  };
+  const ctx = (provenance: 'LIVE_READ' | 'REUSED_SETTLED_READ') => ({
+    bridge: { resolveActiveSerial: async () => 'provenance-device' },
+    resolveTargetPackage: () => pkg,
+    readInteractionSource: async () => ({ ...context, readProvenance: provenance }),
+    invalidateSettledFreshness: () => {},
+    checkInteractionHealth: async () => '',
+    touchEngine: { tap: async () => ({ success: true, durationMs: 1, target: { x: 50, y: 50 } }) },
+  }) as unknown as ServerContext;
+
+  const reused = await handleTouchTool(ctx('REUSED_SETTLED_READ'), 'devgen_lite_tap', { targetLabel: 'Save', settle: false });
+  assert.match(reused!.content.find(item => item.type === 'text')!.text!, /Baseline Evidence: REUSED_SETTLED_READ/,
+    'A reused tree that resolved the contact target must declare itself');
+
+  const live = await handleTouchTool(ctx('LIVE_READ'), 'devgen_lite_tap', { targetLabel: 'Save', settle: false });
+  assert.doesNotMatch(live!.content.find(item => item.type === 'text')!.text!, /Baseline Evidence/,
+    'A live dump needs no provenance note');
+});
+
+test('tap label resolution prioritizes exact labels and preserves resource-id labels', () => {
+  const xml = '<hierarchy><node bounds="[0,0][100,100]">' +
+    '<node text="Save draft" bounds="[0,0][50,50]"/>' +
+    '<node text="Save" resource-id="com.example:id/save_button" bounds="[50,0][100,50]"/></node></hierarchy>';
+  assert.equal(UiNodeFinder.resolveTapTarget(xml, {}, 'Save')?.text, 'Save');
+  assert.equal(UiNodeFinder.resolveTapTarget(xml, {}, 'save_button')?.text, 'Save');
+  assert.equal(UiNodeFinder.resolveTapTarget(xml, {}), undefined);
+});
+
+for (const className of ['android.widget.EditText', 'android.view.View', 'android.widget.TextView']) {
+  test(`focused input preserves explicit package scope (${className})`, () => {
+    const xml = `<hierarchy><node bounds="[0,0][500,500]">
+      <node package="com.foreign" class="${className}" focused="true" text="foreign value" bounds="[10,10][100,100]"/>
+      <node package="com.example.target" class="${className}" focused="false" text="target value" bounds="[110,10][200,100]"/>
+    </node></hierarchy>`;
+    assert.equal(UiNodeFinder.findFocusedInput(xml, 'com.example.target'), undefined);
+    assert.equal(UiNodeFinder.findFocusedInput(xml)?.package, 'com.foreign');
+    assert.equal(UiNodeFinder.findFocusedInput(xml.replace('focused="false"', 'focused="true"'), 'com.example.target')?.text, 'target value');
+  });
+}
+
+test('scoped input verification cannot use a foreign focused field as evidence', async () => {
+  const xml = '<hierarchy><node package="com.foreign" class="android.widget.EditText" focused="true" text="hello" bounds="[0,0][100,100]"/></hierarchy>';
+  const commands: string[] = [];
+  const bridge = {
+    resolveActiveSerial: async () => 'scope-device',
+    invalidateHierarchyCache: () => {},
+    executeShell: async (_serial: string, command: string) => { commands.push(command); return ''; },
+    dumpUiHierarchy: async () => xml,
+  } as unknown as AdbBridge;
+  const engine = new TouchEngine(bridge);
+  await assert.rejects(
+    engine.inputText('hello', { serial: 'scope-device', packageName: 'com.example.target' }),
+    /Input verification failed: No focused input field/
+  );
+  assert.equal(commands.length, 1);
+  assert.match(commands[0], /input text/);
+  commands.length = 0;
+  const result = await engine.clearFocusedInput(undefined, 'scope-device', 'com.example.target');
+  assert.match(result, /30 fallback backspaces/);
+  assert.match(result, /no focused text field was detected/);
+  assert.equal(commands.length, 1);
+});
+
+test('an unscoped clear is scoped to the tree dominant package instead of a foreign focused window', async () => {
+  const runClear = async (xml: string) => {
+    const commands: string[] = [];
+    const bridge = {
+      resolveActiveSerial: async () => 'dominant-device',
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_serial: string, command: string) => { commands.push(command); return ''; },
+      dumpUiHierarchy: async () => xml,
+    } as unknown as AdbBridge;
+    const message = await new TouchEngine(bridge).clearFocusedInput();
+    const backspaces = commands.flatMap(command => command.split(' ')).filter(token => token === '67').length;
+    return { message, backspaces };
+  };
+
+  const foreignFocus = await runClear('<hierarchy>' +
+    '<node package="com.example.app" class="android.view.View" bounds="[0,0][100,200]">' +
+    '<node package="com.example.app" class="android.widget.TextView" text="Deck" bounds="[0,0][100,50]"/>' +
+    '<node package="com.foreign" class="android.widget.EditText" focused="true" text="foreign value" bounds="[0,50][100,100]"/>' +
+    '</node></hierarchy>');
+  assert.match(foreignFocus.message, /no focused text field was detected/,
+    'A field outside the dominant package must not become the delete-count source');
+  assert.equal(foreignFocus.backspaces, 30, 'The bounded fallback sweep is used instead of a foreign length');
+
+  const ownFocus = await runClear('<hierarchy>' +
+    '<node package="com.example.app" class="android.view.View" bounds="[0,0][100,200]">' +
+    '<node package="com.example.app" class="android.widget.EditText" focused="true" text="abcd" bounds="[0,0][100,50]"/>' +
+    '<node package="com.example.app" class="android.widget.TextView" text="Label" bounds="[0,50][100,100]"/>' +
+    '</node></hierarchy>');
+  assert.equal(ownFocus.backspaces, 4, 'The dominant package field is still measured when no scope is named');
+  assert.match(ownFocus.message, /4 detected characters/);
+});
+
+for (const invalid of [-1, 0.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, '2', null, true, {}, []]) {
+  test(`clear count rejects malformed values before device access (${JSON.stringify(invalid)}:${typeof invalid})`, async () => {
+    let deviceCalls = 0;
+    const bridge = {
+      resolveActiveSerial: async () => { deviceCalls++; return 'clear-device'; },
+      dumpUiHierarchy: async () => { deviceCalls++; return ''; },
+      executeShell: async () => { deviceCalls++; return ''; },
+    } as unknown as AdbBridge;
+    await assert.rejects(new TouchEngine(bridge).clearFocusedInput(invalid as number), /finite non-negative safe integer/);
+    assert.equal(deviceCalls, 0);
+  });
+}
+
+for (const count of [0, 1, 201]) {
+  test(`explicit clear count dispatches the requested backspaces (${count})`, async () => {
+    const commands: string[] = [];
+    let reads = 0;
+    const bridge = {
+      resolveActiveSerial: async () => 'clear-device',
+      dumpUiHierarchy: async () => { reads++; return ''; },
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_serial: string, command: string) => { commands.push(command); return ''; },
+    } as unknown as AdbBridge;
+    const result = await new TouchEngine(bridge).clearFocusedInput(count);
+    assert.equal(commands.flatMap(command => command.split(' ').filter(token => token === '67')).length, count);
+    assert.equal(commands.length, Math.ceil(count / 200));
+    assert.equal(reads, 0);
+    assert.match(result, count === 0 ? /explicit clearCount is 0/ : /explicit clearCount/);
+  });
+}
+
+for (const scenario of [
+  { name: 'exact', payload: 'hello', actual: 'hello', status: 'EXACT_MATCH' },
+  { name: 'whitespace', payload: ' hello ', actual: 'hello', status: 'NORMALIZED_MATCH' },
+  { name: 'substring', payload: 'hello', actual: 'prefix hello suffix', status: 'SUBSTRING_MATCH' },
+  { name: 'case', payload: 'hello', actual: 'HELLO', status: 'NORMALIZED_MATCH' },
+  { name: 'punctuation', payload: '123-456', actual: '123456', status: 'NORMALIZED_MATCH' },
+  { name: 'masked', payload: 'secret', actual: '', status: 'MASKED_UNVERIFIABLE' },
+  { name: 'read-failure', payload: 'hello', actual: '', status: 'UNVERIFIABLE' },
+  { name: 'empty', payload: '', actual: '', status: 'EXACT_MATCH' },
+  { name: 'empty-nonempty-field', payload: '', actual: 'existing', status: 'UNVERIFIABLE' },
+  { name: 'whitespace-nonempty-field', payload: ' ', actual: 'existing', status: 'UNVERIFIABLE' },
+  { name: 'mismatch', payload: 'hello', actual: 'different', status: 'REJECT' },
+]) {
+  test(`input reports the limits of field observations (${scenario.name})`, async () => {
+    const xml = `<hierarchy><node package="com.example.input" class="android.widget.EditText" focused="true" password="${scenario.name === 'masked'}" text="${scenario.actual}" bounds="[0,0][100,100]"/></hierarchy>`;
+    const bridge = {
+      resolveActiveSerial: async () => 'input-device',
+      invalidateHierarchyCache: () => {},
+      executeShell: async () => '',
+      dumpUiHierarchy: async () => {
+        if (scenario.name === 'read-failure') throw new Error('Hierarchy unavailable');
+        return xml;
+      },
+    } as unknown as AdbBridge;
+    const invoke = () => new TouchEngine(bridge).inputText(scenario.payload, { packageName: 'com.example.input' });
+    if (scenario.status === 'REJECT') {
+      await assert.rejects(invoke, /Input verification failed/);
+    } else {
+      const result = await invoke();
+      assert.match(result.details, new RegExp(`Input observation: ${scenario.status} —`));
+      assert.doesNotMatch(result.details, /Verified:|Password field received input/);
+      assert.equal(result.success, true);
+    }
+  });
+}
+
+for (const diffPercent of [0, 0.5, 1, 1.01, 25]) {
+  test(`tap feedback reports regional pixel evidence without outcome verdicts (${diffPercent}%)`, async () => {
+    const calls: unknown[] = [];
+    const ctx = {
+      bridge: { resolveActiveSerial: async () => 'feedback-device' },
+      resolveTargetPackage: () => 'com.example.feedback',
+      readInteractionSource: async () => undefined,
+      invalidateSettledFreshness: () => {},
+      motionTracker: {
+        tapWithFeedback: async (options: unknown) => {
+          calls.push(options);
+          return { feedbackDetected: diffPercent > 1, diffPercent,
+            coordinate: { x: 100, y: 200 }, postBase64: 'post-frame', latencyMs: 123 };
+        },
+      },
+      checkInteractionHealth: async () => '\nDEVICE OBSERVATION: test health context',
+      observeContactOutcome: async () => { throw new Error('Contact outcome observation unavailable'); },
+    } as unknown as ServerContext;
+    const result = await handleTouchTool(ctx, 'devgen_tap', {
+      x: 100, y: 200, inspectFeedback: true, radius: 120, durationMs: 80,
+    });
+    assert.deepEqual(calls, [{ x: 100, y: 200, radius: 120, durationMs: 80, serial: 'feedback-device' }]);
+    assert.equal(result?.content.length, 2);
+    assert.deepEqual(result.content[0], { type: 'image', data: 'post-frame', mimeType: 'image/png' });
+    const text = result.content[1];
+    assert.equal(text.type, 'text');
+    if (text.type !== 'text' || typeof text.text !== 'string') throw new Error('Expected feedback text');
+    assert.ok(text.text.includes(`Optical Delta: ${diffPercent}% regional pixel difference`));
+    assert.ok(text.text.includes(diffPercent > 1
+      ? 'Regional pixel difference exceeded the 1% detection threshold'
+      : 'Regional pixel difference did not exceed the 1% detection threshold'));
+    assert.match(text.text, /do not establish a ripple, pressed state, responsiveness or intended action outcome/);
+    assert.match(text.text, /below-threshold result does not establish failure/);
+    assert.match(text.text, /DEVICE OBSERVATION: test health context/);
+    assert.doesNotMatch(text.text, /Verified|confirmed|unresponsive|inactive mock|pixel ripple|✅|⚠️/);
+  });
+}
+
+
+test('inspectCrash returns null when no crash is present', async () => {
+  const bridge = { executeShell: async () => '' } as unknown as AdbBridge;
+  assert.equal(await SubconsciousAnomalyRadar.inspectCrash(bridge, 'sensor', 'com.example.sensor'), null);
+});
+
+test('one persistent crash incident is announced once per device instead of on every later contact', async () => {
+  let logcatReads = 0;
+  const crashBuffer = { text: 'FATAL EXCEPTION: main\nProcess: com.example.repeat, PID: 9\njava.lang.IllegalStateException' };
+  const bridge = { executeShell: async () => { logcatReads++; return crashBuffer.text; } } as unknown as AdbBridge;
+
+  const first = await SubconsciousAnomalyRadar.inspectCrash(bridge, 'repeat-device', 'com.example.repeat');
+  assert.equal(first?.type, 'APP_CRASH_OR_ANR', 'The first observation of an incident must be announced');
+  assert.equal(await SubconsciousAnomalyRadar.inspectCrash(bridge, 'repeat-device', 'com.example.repeat'), null,
+    'The same incident must not be announced again on a later contact');
+
+  const otherDevice = await SubconsciousAnomalyRadar.inspectCrash(bridge, 'other-device', 'com.example.repeat');
+  assert.equal(otherDevice?.type, 'APP_CRASH_OR_ANR', 'Suppression is per device; another device keeps its own announcement');
+
+  crashBuffer.text = 'FATAL EXCEPTION: main\nProcess: com.example.repeat, PID: 9\njava.lang.NullPointerException';
+  const changed = await SubconsciousAnomalyRadar.inspectCrash(bridge, 'repeat-device', 'com.example.repeat');
+  assert.equal(changed?.type, 'APP_CRASH_OR_ANR', 'A different incident text must still be announced');
+  assert.match(changed!.details, /NullPointerException/);
+  assert.equal(logcatReads, 4, 'Each observation still reads the device crash buffer; only the announcement is suppressed');
+});
+
+test('package-scoped crash evidence remains available without an action policy', async () => {
+  const bridge = { executeShell: async () => 'FATAL EXCEPTION: main\nProcess: com.example.sensor, PID: 123\njava.lang.RuntimeException' } as unknown as AdbBridge;
+  const observation = await SubconsciousAnomalyRadar.inspectCrash(bridge, 'sensor-crash', 'com.example.sensor');
+  assert.equal(observation?.type, 'APP_CRASH_OR_ANR');
+  assert.match(observation!.details, /FATAL EXCEPTION/);
+  assert.equal('suggestedAction' in observation!, false);
+});
+
+test('crash alert states its own log timestamp instead of implying the latest contact', () => {
+  const alert = formatRadarAlert({
+    type: 'APP_CRASH_OR_ANR',
+    summary: 'Application Fatal Crash or ANR detected in Android OS telemetry!',
+    details: '11-16 11:34:59.808 26997 26997 E AndroidRuntime: FATAL EXCEPTION: main',
+  });
+  assert.match(alert, /Details: 11-16 11:34:59\.808/);
+  assert.match(alert, /its own log timestamp, not the latest contact/);
+  assert.match(alert, /Correlation with the contact just dispatched: NOT_MEASURED/,
+    'A crash carried in from an earlier session must not read as the answer to this contact');
+  assert.doesNotMatch(alert, /Verified|confirmed/);
+});
+
+for (const scenario of ['already_hidden', 'dismissed', 'still_open', 'pre-read-error', 'post-read-error', 'missing-evidence', 'dispatch-error'] as const) {
+  test(`keyboard dismissal reports measured outcomes (${scenario})`, async () => {
+    let reads = 0;
+    let backCommands = 0;
+    const bridge = {
+      resolveActiveSerial: async () => 'dismiss-device',
+      getResolution: async () => ({ width: 1000, height: 1200 }),
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_serial: string, command: string) => {
+        if (command === 'input keyevent 4') {
+          backCommands++;
+          if (scenario === 'dispatch-error') throw new Error('Dispatch failed');
+          return '';
+        }
+        if (command.includes('dumpsys input_method')) return 'unsupported';
+        reads++;
+        if (scenario === 'pre-read-error' || (scenario === 'post-read-error' && reads > 1)) throw new Error('Probe failed');
+        if (scenario === 'missing-evidence') return '';
+        return `mInputMethodWindowVisibleHeight=${scenario === 'already_hidden' || (scenario === 'dismissed' && reads > 1) ? 0 : 300}`;
+      },
+      getKeyboardState: AdbBridge.prototype.getKeyboardState,
+      dismissKeyboard: AdbBridge.prototype.dismissKeyboard,
+    } as unknown as AdbBridge;
+    const result = await bridge.dismissKeyboard('dismiss-device');
+    const unknown = scenario.endsWith('error') || scenario === 'missing-evidence';
+    assert.equal(result.status, unknown ? 'unknown' : scenario);
+    assert.equal(backCommands, ['already_hidden', 'pre-read-error', 'missing-evidence'].includes(scenario) ? 0 : 1);
+    assert.equal(result.backKeyDispatched, backCommands > 0 && scenario !== 'dispatch-error');
+    const ctx = {
+      bridge: { resolveActiveSerial: async () => 'dismiss-device', dismissKeyboard: async () => result },
+      invalidateSettledFreshness: () => {},
+    } as unknown as ServerContext;
+    const output = await handleTouchTool(ctx, 'devgen_lite_dispatch_gesture', { action: 'dismiss_keyboard' });
+    assert.match(JSON.stringify(output), new RegExp(`Keyboard dismissal: ${result.status}`));
+    assert.doesNotMatch(JSON.stringify(output), /Full viewport restored|dismissed successfully/);
+  });
+}
+
+for (const status of ['already_hidden', 'dismissed', 'still_open', 'unknown'] as const) {
+  test(`text input preserves keyboard dismissal status (${status})`, async () => {
+    const bridge = {
+      resolveActiveSerial: async () => 'input-dismiss-device',
+      invalidateHierarchyCache: () => {},
+      executeShell: async () => '',
+      dumpUiHierarchy: async () => '<hierarchy><node class="android.widget.EditText" focused="true" text="hello" bounds="[0,0][100,100]"/></hierarchy>',
+      dismissKeyboard: async () => ({ status, backKeyDispatched: status === 'dismissed' || status === 'still_open' }),
+    } as unknown as AdbBridge;
+    const result = await new TouchEngine(bridge).inputText('hello', { dismissKeyboard: true });
+    assert.match(result.details, new RegExp(`Keyboard dismissal: ${status};`));
+    assert.equal(result.verificationSnapshot, undefined);
+    assert.doesNotMatch(result.details, /\[Keyboard dismissed\]/);
+  });
+}
+
+for (const dismissKeyboard of [false, true]) {
+  test(`input forwards a fresh verification snapshot only without dismissal (${dismissKeyboard})`, async () => {
+    const xml = '<hierarchy><node package="com.example.input" class="android.widget.EditText" focused="true" text="hello" bounds="[0,0][100,100]"/></hierarchy>';
+    const bridge = {
+      resolveActiveSerial: async () => 'snapshot-device',
+      invalidateHierarchyCache: () => {},
+      executeShell: async () => '',
+      dumpUiHierarchy: async (_serial: string, options: { forceFresh?: boolean }) => {
+        assert.equal(options.forceFresh, true);
+        return xml;
+      },
+      dismissKeyboard: async () => { throw new Error('Dismissal unknown'); },
+    } as unknown as AdbBridge;
+    const engine = new TouchEngine(bridge);
+    let observations = 0;
+    const ctx = {
+      bridge,
+      touchEngine: engine,
+      resolveTargetPackage: () => 'com.example.input',
+      readInteractionSource: async () => ({ xml: 'before-input' }),
+      invalidateSettledFreshness: () => {},
+      observeContactOutcome: async (_serial: string, options: { baselineXml?: string; initialSnapshot?: { serial: string; xml: string; timestamp: number } }) => {
+        observations++;
+        assert.equal(options.baselineXml, 'before-input');
+        if (dismissKeyboard) {
+          assert.equal(options.initialSnapshot, undefined);
+        } else {
+          assert.equal(options.initialSnapshot?.xml, xml);
+          assert.equal(options.initialSnapshot?.serial, 'snapshot-device');
+          assert.ok(Date.now() - options.initialSnapshot!.timestamp < 750);
+        }
+        return { settleNote: '', driftAlert: '', anomaly: null };
+      },
+    } as unknown as ServerContext;
+    await handleTouchTool(ctx, 'devgen_input_text', { text: 'hello', dismissKeyboard });
+    assert.equal(observations, 1);
+  });
+}
+
+for (const scenario of ['changed', 'unchanged', 'stale', 'future', 'foreign', 'invalid-time', 'invalid-xml', 'moving', 'no-baseline'] as const) {
+  test(`settling reuses only eligible snapshots and preserves change evidence (${scenario})`, async () => {
+    const bridge = new AdbBridge();
+    const before = '<hierarchy><node text="before"/></hierarchy>';
+    const after = scenario === 'unchanged' ? before : '<hierarchy><node text="after"/></hierarchy>';
+    let dumps = 0;
+    bridge.dumpUiHierarchy = async (_serial, options) => {
+      assert.equal(options?.forceFresh, true);
+      dumps++;
+      return scenario === 'moving' ? '<hierarchy><node text="later"/></hierarchy>' : after;
+    };
+    const timestamp = scenario === 'stale' ? Date.now() - 1000
+      : scenario === 'future' ? Date.now() + 10000
+      : scenario === 'invalid-time' ? NaN : Date.now();
+    const result = await bridge.waitForScreenSettled('snapshot-device', scenario === 'no-baseline' ? undefined : before, 1500, {
+      serial: scenario === 'foreign' ? 'other-device' : 'snapshot-device',
+      xml: scenario === 'invalid-xml' ? '' : after,
+      timestamp,
+    });
+    const rejected = ['stale', 'future', 'foreign', 'invalid-time', 'invalid-xml'].includes(scenario);
+    assert.equal(dumps, rejected || scenario === 'moving' ? 2 : 1);
+    assert.equal(result.settled, true);
+    assert.equal(result.transitionOccurred, scenario !== 'unchanged' && scenario !== 'no-baseline');
+    assert.equal(result.settledXml, scenario === 'moving'
+      ? '<hierarchy><node text="later"/></hierarchy>' : after);
+  });
+}
+
+for (const scenario of ['helper-success', 'helper-no-marker', 'helper-error'] as const) {
+  test(`pinch exposes its actual dispatch mode (${scenario})`, async () => {
+    const serial = `pinch-mode-${scenario}`;
+    const commands: string[] = [];
+    const bridge = {
+      resolveActiveSerial: async () => serial,
+      getResolution: async () => ({ width: 1000, height: 1200 }),
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_serial: string, command: string) => {
+        commands.push(command);
+        if (command.includes('ls -l')) {
+          return '-rw-r--r-- 1 root root 4268 2026-01-01 00:00 devgen-lite-pinch.dex';
+        }
+        if (command.includes('app_process')) {
+          if (scenario === 'helper-error') throw new Error('Helper unavailable');
+          return scenario === 'helper-success' ? 'DEVGEN_PINCH_OK' : '';
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+    const engine = new TouchEngine(bridge);
+    const result = await engine.pinch('out');
+    const mode = scenario === 'helper-success' ? 'dual_pointer_helper' : 'parallel_swipe_fallback';
+    assert.equal(result.dispatchMode, mode);
+    assert.equal(commands.some(command => command.includes('& wait')), scenario !== 'helper-success');
+    assert.match(result.details, scenario === 'helper-success' ? /Dual-Pointer MotionEvent/ : /Parallel Swipe Fallback/);
+
+    const ctx = {
+      bridge,
+      resolveTargetPackage: () => undefined,
+      touchEngine: { pinch: async () => result },
+      checkInteractionHealth: async () => '\nDEVICE OBSERVATION: test health context',
+    } as unknown as ServerContext;
+    const output = await handleTouchTool(ctx, 'devgen_pinch', { direction: 'out' });
+    const text = JSON.stringify(output);
+    assert.match(text, new RegExp(`Dispatch Mode: ${mode}`));
+    assert.match(text, /intended zoom outcome are unverified/);
+    assert.doesNotMatch(text, /Dynamics: Concurrent dual-pointer gesture/);
+    assert.match(text, /DEVICE OBSERVATION: test health context/);
+  });
+}
+
+for (const gesture of ['tap', 'hold', 'swipe', 'curve', 'flick', 'pinch'] as const) {
+  test(`touch physics dispatches ${gesture} without keyboard interlocks or corner relocation`, async () => {
+    const commands: string[] = [];
+    let keyboardReads = 0;
+    const bridge = {
+      resolveActiveSerial: async () => 'sensor-touch',
+      getResolution: async () => ({ width: 1000, height: 1200 }),
+      getKeyboardState: async () => {
+        keyboardReads++;
+        return { isKeyboardOpen: true, keyboardHeight: 600, occludedY: 600 };
+      },
+      getDisplayRefreshRateInfo: async () => ({ rate: 60, isFallback: false }),
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_serial: string, command: string) => { commands.push(command); return ''; },
+    } as unknown as AdbBridge;
+    const engine = new TouchEngine(bridge);
+    if (gesture === 'tap' || gesture === 'hold') {
+      const result = gesture === 'tap' ? await engine.tap(2, 1198) : await engine.pressAndHold(2, 1198);
+      const point = result.target as { x: number; y: number };
+      assert.ok(point.x < 10 && point.y > 1190, JSON.stringify(point));
+    } else if (gesture === 'swipe') await engine.swipe(100, 1100, 200, 1000);
+    else if (gesture === 'curve') await engine.swipeCurve(100, 1100, 200, 1000);
+    else if (gesture === 'flick') await engine.flick('up', { startY: 1100 });
+    else await engine.pinch('in', { centerY: 1100 });
+    assert.ok(commands.some(command => command.includes('input ') || command.includes('DevGenPinch')));
+    assert.equal(keyboardReads, 0);
+  });
+}
+
+test('touch coordinate validation still rejects malformed input', async () => {
+  const bridge = {
+    resolveActiveSerial: async () => 'sensor-validation',
+    getResolution: async () => ({ width: 1000, height: 1200 }),
+  } as unknown as AdbBridge;
+  await assert.rejects(new TouchEngine(bridge).tap(NaN, 10));
+});
+
+test('protocol scripts require a successful fresh build before testing compiled entrypoints', () => {
+  const manifest = JSON.parse(fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as {
+    scripts: Record<string, string>;
+  };
+  assert.equal(manifest.scripts['test:protocol'], 'npm run build && npm run test:protocol:unit');
+  assert.equal(manifest.scripts['test:protocol:unit'], 'tsx --test src/testing/test-mcp-safety.ts');
+  assert.equal(manifest.scripts['test-mcp'], 'npm run build && tsx src/testing/test-mcp.ts');
+  assert.match(manifest.scripts['test:all'], /(?:^|&&\s*)npm run test:protocol(?:\s*&&|$)/);
+  for (const suite of ['test:context', 'test:visual', 'test:protocol:unit']) {
+    assert.ok(manifest.scripts['check'].includes(`npm run ${suite}`),
+      `npm run check must run ${suite} instead of leaving it to a manual run`);
+  }
+  assert.equal(manifest.scripts['prepublishOnly'], 'npm run check');
+});
+
+test('diagnostic arguments retain only reviewed numeric and boolean metadata', () => {
+  assert.deepEqual(FrictionLogger.sanitizeArgs({
+    text: 'secret', inputText: 'secret', password: 'secret', token: 123456,
+    steps: [{ text: 'nested-secret' }], unknown: true, x: 42, durationMs: 65,
+    settle: false, radius: Infinity, timeoutMs: 'secret', serial: 'secret',
+  }), { x: 42, durationMs: 65, settle: false });
+  assert.equal(FrictionLogger.sanitizeArgs({ text: 'secret' }), undefined);
+  assert.equal(FrictionLogger.sanitizeArgs(undefined), undefined);
+});
+
+test('slow tool threshold sits above a measured settled-read cost', () => {
+  const override = Number(process.env.DEVGEN_SLOW_TOOL_MS?.trim());
+  if (Number.isFinite(override) && override > 0) return; // An explicit operator override is deliberate.
+  assert.ok(FrictionLogger.SLOW_TOOL_THRESHOLD_MS >= 5000,
+    'The spike threshold must leave room above the 2.6-3.9s a settled inspection measured over wireless ADB');
+});
+
+test('diagnostic errors redact raw, escaped, encoded and nested request strings', () => {
+  const secret = "private value's বাংলা\nnext";
+  const encoded = Buffer.from(secret).toString('base64');
+  const escaped = secret.replace(/ /g, '%s').replace(/'/g, "'\\''");
+  const message = `Failure: ${secret} | ${encoded} | ${escaped} | ${JSON.stringify(secret)} | nested-secret`;
+  const sanitized = FrictionLogger.sanitizeError(message, { text: secret, steps: [{ text: 'nested-secret' }] });
+  assert.doesNotMatch(sanitized, /private|nested-secret|বাংলা/);
+  assert.ok(!sanitized.includes(encoded));
+  assert.match(sanitized, /Failure: \[REDACTED\]/);
+  assert.equal(FrictionLogger.sanitizeError('device offline', {}), 'device offline');
+});
+
+test('sensitive ADB failures omit command payload and process output', async () => {
+  const bridge = new AdbBridge({ adbPath: process.execPath });
+  await assert.rejects(bridge.exec(['-e', "console.error('payload-secret'); process.exit(7)"], 5000, true), {
+    message: 'ADB command failed [sensitive payload omitted] (code 7)',
+  });
+});
+
+test('sensitive ADB timeouts omit command payload', async () => {
+  const bridge = new AdbBridge({ adbPath: process.execPath });
+  await assert.rejects(bridge.exec(['-e', "setTimeout(() => console.log('payload-secret'), 10000)"], 100, true), {
+    message: 'ADB command timed out after 100ms [sensitive payload omitted]',
+  });
+});
+
+test('non-sensitive ADB failures preserve diagnostic output', async () => {
+  const bridge = new AdbBridge({ adbPath: process.execPath });
+  await assert.rejects(bridge.exec(['-e', "console.error('device offline'); process.exit(1)"], 5000), /device offline/);
+});
+
+test('MCP input failures redact payloads in both response and persistent journal', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-log-redaction-'));
+  FrictionLogger.setBaseDir(root);
+  const server = new Server({ name: 'redaction-test', version: '1.0.0' }, { capabilities: { tools: {}, prompts: {} } });
+  const client = new Client({ name: 'redaction-client', version: '1.0.0' });
+  t.after(async () => {
+    await client.close(); await server.close();
+    FrictionLogger.setBaseDir(path.resolve('.devgen', 'logs'));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const application = Object.create(DevGenLiteMcpServer.prototype) as { registerHandlers(): void };
+  Object.assign(application, {
+    server,
+    bridge: { resolveActiveSerial: async () => 'mock-device' },
+    resolveTargetPackage: () => undefined,
+    readInteractionSource: async () => undefined,
+    invalidateSettledFreshness: () => {},
+    touchEngine: { inputText: async (text: string) => { throw new Error(`Input failed: ${text}`); } },
+  });
+  application.registerHandlers();
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport); await client.connect(clientTransport);
+  const result = await client.callTool({ name: 'devgen_input_text', arguments: { text: 'private-password', dismissKeyboard: false } });
+  assert.equal(result.isError, true);
+  assert.doesNotMatch(JSON.stringify(result), /private-password/);
+  assert.match(JSON.stringify(result), /REDACTED/);
+  const journal = fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8');
+  assert.doesNotMatch(journal, /private-password/);
+  assert.deepEqual(JSON.parse(journal).argsSummary, { dismissKeyboard: false });
+});
+
+for (const scenario of ['missing-resolution', 'missing-ime-height', 'valid-boundary', 'closed']) {
+  test(`devgen_lite_inspect_screen reports keyboard geometry without fabricated boundaries (${scenario})`, async (t) => {
+    const serial = 'mock-keyboard-device';
+    const calls: string[] = [];
+    const bridge = {
+      resolveActiveSerial: async (requested?: string) => {
+        assert.equal(requested, serial);
+        calls.push('resolve');
+        return serial;
+      },
+      getResolution: async (requested: string) => {
+        assert.equal(requested, serial);
+        calls.push('resolution');
+        return scenario === 'missing-resolution' ? undefined : { width: 1000, height: 1200 };
+      },
+      executeShell: async (requested: string, command: string) => {
+        assert.equal(requested, serial);
+        calls.push(command);
+        if (command === "dumpsys input_method | grep -E 'mInputShown'") {
+          assert.equal(scenario, 'missing-ime-height');
+          return 'mInputShown=true';
+        }
+        assert.equal(command, "dumpsys window | grep -E 'mInputMethodWindowVisibleHeight|mPackageName.*inputmethod|mCurrentFocus'");
+        return scenario === 'missing-ime-height' ? '' : `mInputMethodWindowVisibleHeight=${scenario === 'closed' ? 0 : 300}`;
+      },
+      readScreenContext: async (requested: string) => {
+        assert.equal(requested, serial);
+        calls.push('hierarchy');
+        return {
+          xml: '<hierarchy><node package="com.example.keyboard" class="android.view.View" bounds="[0,0][1000,1200]"/></hierarchy>',
+          treePackage: 'com.example.keyboard', foregroundPackage: 'com.example.keyboard',
+          foregroundActivity: 'Main', consistent: true,
+        };
+      },
+      getKeyboardState(requested: string) {
+        return AdbBridge.prototype.getKeyboardState.call(this as unknown as AdbBridge, requested);
+      },
+    };
+    const server = new Server({ name: 'keyboard-output-test', version: '1.0.0' }, { capabilities: { tools: {}, prompts: {} } });
+    const client = new Client({ name: 'keyboard-output-client', version: '1.0.0' });
+    t.after(async () => { await client.close(); await server.close(); });
+    // Bypass hardware/storage construction, but register the real production request handlers.
+    const application = Object.create(DevGenLiteMcpServer.prototype) as {
+      registerHandlers(): void;
+    };
+    Object.assign(application, {
+      server, bridge,
+    });
+    application.registerHandlers();
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    const result = await client.callTool({ name: 'devgen_lite_inspect_screen', arguments: { serial } });
+    assert.notEqual(result.isError, true);
+    assert.ok(Array.isArray(result.content));
+    const text = result.content.map(item => item.type === 'text' ? item.text : '').join('\n');
+    assert.doesNotMatch(text, /Y[= ≥]+(?:null|undefined|NaN)|1800/);
+    if (scenario.startsWith('missing')) {
+      assert.match(text, /occlusion boundary is unavailable/);
+      assert.doesNotMatch(text, /are (?:currently )?occluded|covering screen below|Y=|Y ≥/);
+    } else if (scenario === 'valid-boundary') {
+      assert.match(text, /900/);
+      assert.match(text, /300px/);
+      assert.match(text, /individual element occlusion is not verified/);
+    } else {
+      assert.doesNotMatch(text, /Active Keyboard:|occluded|Occlusion Boundary:/);
+    }
+    assert.equal(calls.filter(call => call === 'hierarchy').length, 1);
+    assert.equal(calls.filter(call => call === 'resolution').length, 1);
+    assert.equal(calls.filter(call => call.startsWith('dumpsys')).length, scenario === 'missing-ime-height' ? 2 : 1);
+  });
+}
+
+test('smoke plans and observation allowlist match registered input schemas', async (t) => {
+  const server = new Server({ name: 'smoke-schema-test', version: '1' }, { capabilities: { tools: {}, prompts: {} } });
+  const client = new Client({ name: 'smoke-schema-client', version: '1' });
+  t.after(async () => { await client.close(); await server.close(); });
+  const application = Object.create(DevGenLiteMcpServer.prototype) as { registerHandlers(): void };
+  Object.assign(application, { server });
+  application.registerHandlers();
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  await server.connect(st);
+  await client.connect(ct);
+  const tools = new Map((await client.listTools()).tools.map(tool => [tool.name, tool]));
+  for (const name of OBSERVATION_TOOLS) {
+    assert.ok(tools.has(name), `Unregistered observation tool: ${name}`);
+    assert.doesNotThrow(() => assertTestRequestAllowed('tools/call', { name }, false, false));
+  }
+  for (const request of [...OBSERVATION_SMOKE_REQUESTS, ...INTERACTION_SMOKE_REQUESTS]) {
+    const tool = tools.get(request.name);
+    assert.ok(tool, `Unregistered smoke tool: ${request.name}`);
+    const args = { ...request.arguments, serial: 'smoke-device' };
+    assert.equal(new AjvJsonSchemaValidator().getValidator(tool.inputSchema)(args).valid, true,
+      `Invalid smoke arguments: ${request.name}`);
+    const properties = tool.inputSchema.properties ?? {};
+    for (const key of Object.keys(args)) {
+      assert.ok(key in properties, `Undocumented smoke argument: ${request.name}.${key}`);
+    }
+  }
+  for (const request of OBSERVATION_SMOKE_REQUESTS) {
+    assert.doesNotThrow(() => assertTestRequestAllowed('tools/call', request, false, false));
+  }
+  for (const request of INTERACTION_SMOKE_REQUESTS) {
+    assert.throws(() => assertTestRequestAllowed('tools/call', request, false, false));
+    assert.doesNotThrow(() => assertTestRequestAllowed('tools/call', request, false, true));
+  }
+});
+
+test('all registered tools declare additionalProperties: false and reject unknown arguments', async (t) => {
+  const server = new Server({ name: 'schema-guard-test', version: '1' }, { capabilities: { tools: {}, prompts: {} } });
+  const client = new Client({ name: 'schema-guard-client', version: '1' });
+  t.after(async () => { await client.close(); await server.close(); });
+  const application = Object.create(DevGenLiteMcpServer.prototype) as { registerHandlers(): void };
+  Object.assign(application, { server });
+  application.registerHandlers();
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  await server.connect(st);
+  await client.connect(ct);
+  const tools = (await client.listTools()).tools;
+  assert.equal(tools.length, 7);
+  for (const tool of tools) {
+    assert.equal((tool.inputSchema as Record<string, unknown>).additionalProperties, false,
+      `${tool.name} must declare additionalProperties: false`);
+  }
+  const result = await client.callTool({
+    name: 'devgen_lite_extract_motion_physics',
+    arguments: { samplingWindowMs: 500 },
+  });
+  assert.equal(result.isError, true);
+  const textContent = (result.content as Array<{ type: string; text: string }>)[0]?.text ?? '';
+  assert.match(textContent, /Invalid argument "samplingWindowMs"/);
+});
+
+test('package preview excludes compiled tests and preserves runtime assets', async () => {
+  const repository = fileURLToPath(new URL('../../', import.meta.url));
+  const command = process.platform === 'win32' ? 'cmd.exe' : 'npm';
+  const args = process.platform === 'win32'
+    ? ['/d', '/s', '/c', 'npm pack --dry-run --ignore-scripts --json']
+    : ['pack', '--dry-run', '--ignore-scripts', '--json'];
+  const { stdout } = await promisify(execFile)(command, args, {
+    cwd: repository, timeout: 30000, maxBuffer: 4 * 1024 * 1024,
+    env: { ...process.env, npm_config_update_notifier: 'false' },
+  });
+  const parsed = JSON.parse(stdout) as Record<string, { files: Array<{ path: string }> }>;
+  const packages = Object.values(parsed);
+  assert.equal(packages.length, 1);
+  const files = packages[0].files.map(file => file.path);
+  for (const required of ['package.json', 'README.md', 'LICENSE', 'instructions.md', 'dist/mcp/index.js', 'dist/mcp/server.js']) {
+    assert.ok(files.includes(required), `Missing runtime asset: ${required}`);
+  }
+  assert.ok(!files.some(file => file.startsWith('dist/testing/')));
+  assert.ok(!files.some(file => /(^|\/)(\.devgen|\.env|scratch|node_modules)(\/|$)/.test(file)));
+  for (const file of files.filter(entry => entry.startsWith('dist/') && entry.endsWith('.js'))) {
+    const source = path.join(repository, 'src', file.slice('dist/'.length).replace(/\.js$/, '.ts'));
+    assert.ok(fs.existsSync(source),
+      `Packaged build output has no source: ${file}. Clear dist before building so purged modules cannot ship.`);
+  }
+});
+
+test('no-touch request boundary rejects touch, dismiss, and unreviewed tools', () => {
+  for (const name of [
+    'devgen_quick_tap', 'devgen_dispatch_gesture',
+    'devgen_bootstrap_topology',
+    'devgen_navigate_to', 'unreviewed_tool',
+  ]) {
+    assert.throws(() => assertTestRequestAllowed('tools/call', { name }, false, false), /No-touch test refuses/);
+  }
+  assert.throws(() => assertTestRequestAllowed('tools/call', {}, false, false));
+  assert.doesNotThrow(() => assertTestRequestAllowed('tools/call', { name: 'devgen_lite_inspect_screen' }, false, false));
+  assert.doesNotThrow(() => assertTestRequestAllowed('tools/call', { name: 'devgen_lite_dispatch_gesture' }, false, true));
+});
+
+test('protocol-only policy rejects every tool call even with interactions enabled', () => {
+  for (const name of ['devgen_quick_tap', 'devgen_dump_hierarchy']) {
+    assert.throws(() => assertTestRequestAllowed('tools/call', { name }, true, true), /must not invoke device tools/);
+  }
+  for (const method of ['initialize', 'tools/list']) {
+    assert.doesNotThrow(() => assertTestRequestAllowed(method, {}, true, false));
+  }
+});
+
+test('real stdio handshake and tool catalogue work without ADB or device tool calls', { timeout: 20000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-protocol-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const entry = fileURLToPath(new URL(
+    import.meta.url.endsWith('.ts') ? '../../dist/testing/test-mcp.js' : './test-mcp.js',
+    import.meta.url
+  ));
+  const repository = fileURLToPath(new URL('../../', import.meta.url));
+  const { stdout } = await promisify(execFile)(process.execPath, [entry, '--protocol-only', '--interactions'], {
+    cwd: root,
+    env: {
+      ...process.env,
+      ADB_PATH: path.join(root, 'nonexistent-adb'),
+      DEVGEN_TEST_INTERACTIONS: '1',
+    },
+    timeout: 15000,
+    maxBuffer: 2 * 1024 * 1024,
+  });
+  assert.match(stdout, /Protocol-only verification passed/);
+  assert.match(stdout, /No tools\/call requests were sent/);
+  assert.ok(fs.existsSync(path.join(repository, 'dist', 'mcp', 'index.js')));
+  assert.deepEqual(fs.readdirSync(root), [], 'Stateless bridge leaves zero filesystem footprint on startup');
+});
+
+test('serializeForDevice enforces FIFO concurrency per serial and runs distinct serials in parallel', async () => {
+  const server = Object.create(DevGenLiteMcpServer.prototype) as DevGenLiteMcpServer;
+  const executionLog: string[] = [];
+
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  // 1. Same serial: FIFO ordering
+  const p1 = server.serializeForDevice('device-fifo', async () => {
+    executionLog.push('dev1:task1:start');
+    await sleep(40);
+    executionLog.push('dev1:task1:end');
+    return 'result1';
+  });
+
+  const p2 = server.serializeForDevice('device-fifo', async () => {
+    executionLog.push('dev1:task2:start');
+    await sleep(10);
+    executionLog.push('dev1:task2:end');
+    return 'result2';
+  });
+
+  // 2. Different serial: runs concurrently without waiting for device-fifo
+  const p3 = server.serializeForDevice('device-other', async () => {
+    executionLog.push('dev2:task1:start');
+    await sleep(15);
+    executionLog.push('dev2:task1:end');
+    return 'result3';
+  });
+
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+  assert.equal(r1, 'result1');
+  assert.equal(r2, 'result2');
+  assert.equal(r3, 'result3');
+
+  // FIFO check: task1 must finish before task2 starts on device-fifo
+  const dev1Task1EndIdx = executionLog.indexOf('dev1:task1:end');
+  const dev1Task2StartIdx = executionLog.indexOf('dev1:task2:start');
+  assert.ok(dev1Task1EndIdx < dev1Task2StartIdx, 'Task 1 must complete before Task 2 starts on the same device');
+
+  // Concurrent check: dev2:task1 must finish before dev1:task1 finishes (since 15ms < 40ms)
+  const dev2Task1EndIdx = executionLog.indexOf('dev2:task1:end');
+  assert.ok(dev2Task1EndIdx < dev1Task1EndIdx, 'Distinct device serials must execute concurrently without blocking');
+
+  // 3. Fault isolation: error in first task does not abort subsequent queued tasks
+  let taskRunAfterFailure = false;
+  const failingTask = server.serializeForDevice('device-fault', async () => {
+    throw new Error('Hardware glitch');
+  });
+  const subsequentTask = server.serializeForDevice('device-fault', async () => {
+    taskRunAfterFailure = true;
+    return 'recovered';
+  });
+
+  await assert.rejects(failingTask, /Hardware glitch/);
+  const recoveredResult = await subsequentTask;
+  assert.equal(recoveredResult, 'recovered');
+  assert.equal(taskRunAfterFailure, true);
+
+  // 4. Memory cleanup check: idle device queues are deleted once settled
+  await sleep(10);
+  assert.equal(server.getDeviceQueues().get('device-fifo'), undefined, 'Idle device queues must be cleaned up from memory');
+  assert.equal(server.getDeviceQueues().get('device-other'), undefined, 'Idle device queues must be cleaned up from memory');
+  assert.equal(server.getDeviceQueues().get('device-fault'), undefined, 'Idle device queues must be cleaned up from memory');
+});
+
+test('DexDeployer enforces exact size verification and rejects truncated deployments', async () => {
+  const payload = Buffer.from('test-dex-payload-content', 'utf8').toString('base64');
+  const expectedSize = Buffer.from(payload, 'base64').length;
+  const deployer = new DexDeployer({ remotePath: '/data/local/tmp/test.dex', base64: payload });
+
+  // 1. Rejects deployment when size is truncated / mismatched
+  const truncatedBridge = {
+    executeShell: async (_serial: string, cmd: string) => {
+      if (cmd.includes('ls -l')) {
+        return '-rw-r--r-- 1 root root 10 2026-01-01 00:00 test.dex';
+      }
+      return '';
+    },
+  } as unknown as AdbBridge;
+
+  await assert.rejects(
+    deployer.ensureDeployed(truncatedBridge, 'device-truncated'),
+    /DEX deployment size verification failed/
+  );
+
+  // 2. Succeeds when size strictly matches expected byte size
+  const validBridge = {
+    executeShell: async (_serial: string, cmd: string) => {
+      if (cmd.includes('ls -l')) {
+        return `-rw-r--r-- 1 root root ${expectedSize} 2026-01-01 00:00 test.dex`;
+      }
+      return '';
+    },
+  } as unknown as AdbBridge;
+
+  await assert.doesNotReject(deployer.ensureDeployed(validBridge, 'device-valid'));
+});
+

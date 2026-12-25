@@ -1,0 +1,74 @@
+{
+  "name": "devgen-lite",
+  "version": "1.0.0",
+  "description": "DevGen Lite: Local MCP bridge for Android hierarchy observations, screen capture, gesture dispatch, motion profiling and device telemetry.",
+  "type": "module",
+  "main": "dist/mcp/index.js",
+  "bin": {
+    "devgen-lite": "dist/mcp/index.js"
+  },
+  "files": [
+    "dist",
+    "!dist/testing/**",
+    "README.md",
+    "LICENSE",
+    "instructions.md",
+    "AGENTS.md"
+  ],
+  "scripts": {
+    "build": "node scripts/clean-dist.mjs && tsc",
+    "lint": "eslint src",
+    "lint:fix": "eslint src --fix",
+    "check": "npm run check:arch && tsc --noEmit && eslint src && npm run build && npm run test:context && npm run test:visual && npm run test:protocol:unit",
+    "prepublishOnly": "npm run check",
+    "mcp": "node dist/mcp/index.js",
+    "mcp:dev": "tsx src/mcp/index.ts",
+    "test-mcp": "npm run build && tsx src/testing/test-mcp.ts",
+    "test:visual": "tsx --test src/testing/test-visual-integrity.ts",
+    "test:context": "tsx --test src/testing/test-operational-contract.ts src/testing/test-execution.ts",
+    "test:protocol": "npm run build && npm run test:protocol:unit",
+    "test:protocol:unit": "tsx --test src/testing/test-mcp-safety.ts",
+    "test:architecture": "node --test scripts/test-architecture.mjs",
+    "test:all": "npm run check:arch && npm run test:context && npm run test:visual && npm run test:protocol",
+    "check:arch": "node scripts/check-architecture.mjs && npm run test:architecture"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "android",
+    "adb",
+    "mobile-testing",
+    "ux-testing",
+    "ai-agent",
+    "claude",
+    "cursor",
+    "windsurf",
+    "antigravity"
+  ],
+  "author": "Ayan Majumdar",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ayanmajumdar144-stack/devgen-lite.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ayanmajumdar144-stack/devgen-lite/issues"
+  },
+  "homepage": "https://github.com/ayanmajumdar144-stack/devgen-lite#readme",
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "@types/pngjs": "^6.0.5",
+    "eslint": "^10.12.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.71.1"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.1",
+    "pngjs": "^7.0.0"
+  },
+  "engines": {
+    "node": "^22.13.0 || >=24.0.0"
+  }
+}

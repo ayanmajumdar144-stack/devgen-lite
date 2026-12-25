@@ -1,0 +1,5 @@
+# Pin every text file to LF in the repository and in the working tree.
+# Nothing pinned this before, so core.autocrlf=true (set machine-wide) gave
+# Windows checkouts CRLF while other machines stayed LF. text=auto leaves
+# genuine binary files untouched.
+* text=auto eol=lf
