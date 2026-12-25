@@ -13,17 +13,13 @@ No formal versioned GitHub Release or Git tag has been published yet. Security f
 
 **Do not report security vulnerabilities, exploit payloads, credentials, or device logs in public GitHub issues or pull requests.**
 
-### Current private reporting status
-
-> **Note:** As of the last repository audit, GitHub **Private Vulnerability Reporting** is **not yet enabled** on `ayanmajumdar144-stack/devgen-lite`. Until the repository owner enables it under **Settings → Code security → Private vulnerability reporting**, do not post sensitive vulnerability details publicly.
-
-Once Private Vulnerability Reporting is enabled on GitHub:
+GitHub **Private Vulnerability Reporting** is enabled on `ayanmajumdar144-stack/devgen-lite`:
 
 1. Navigate to the repository's **Security** tab.
 2. Select **Advisories → Report a vulnerability**.
 3. Include a concise description, affected file/tool, reproduction steps (with sanitized inputs), and potential impact.
 
-Before that channel is enabled, open a brief public issue **only** to request a private contact channel — include zero exploit details, payloads, secrets, or sensitive logs.
+This opens a private advisory visible only to you and the repository maintainer.
 
 ## Security Boundaries & Scope
 

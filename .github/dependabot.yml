@@ -16,6 +16,15 @@ updates:
         update-types:
           - 'minor'
           - 'patch'
+    ignore:
+      # Hold TypeScript major upgrades until typescript-eslint supports the new major peer range
+      - dependency-name: 'typescript'
+        update-types:
+          - 'version-update:semver-major'
+      # Hold @types/node major upgrades beyond engines.node (Node 22.x / 24.x)
+      - dependency-name: '@types/node'
+        update-types:
+          - 'version-update:semver-major'
 
   - package-ecosystem: 'github-actions'
     directory: '/'
