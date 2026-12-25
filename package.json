@@ -57,15 +57,15 @@
   },
   "homepage": "https://github.com/ayanmajumdar144-stack/devgen-lite#readme",
   "devDependencies": {
-    "@types/node": "^24.19.2",
+    "@types/node": "^26.6.12",
     "@types/pngjs": "^6.0.5",
-    "eslint": "^10.12.0",
-    "tsx": "^4.19.3",
-    "typescript": "^5.8.2",
-    "typescript-eslint": "^8.71.1"
+    "eslint": "^10.17.0",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "typescript-eslint": "^8.77.0"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.1",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "pngjs": "^7.0.0"
   },
   "engines": {
