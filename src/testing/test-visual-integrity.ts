@@ -616,7 +616,7 @@ test('motion engine reports zero confidence and insufficient evidence when only 
   assert.equal(profile.sampledFrames, 1);
   assert.equal(profile.curveType, 'INSTANT');
   assert.equal(profile.confidence, 0);
-  assert.match(profile.summary, /insufficient temporal evidence from 1 sampled frame\./);
+  assert.match(profile.summary, /measurable \(insufficient temporal evidence: 1 sampled frame\)\./);
   assert.match(profile.summary, /elapsed/);
 });
 

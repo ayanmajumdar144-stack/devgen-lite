@@ -68,7 +68,6 @@ Use the YAML forms under `.github/ISSUE_TEMPLATE/`:
 Releases will follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (`MAJOR.MINOR.PATCH`) and [CHANGELOG.md](CHANGELOG.md):
 
 - **Tag format:** Annotated Git tags named `vX.Y.Z` (e.g. `v1.0.0`, `v1.1.0`) matching `package.json` `version`.
-- **Note:** No formal GitHub Release or Git tag has been published yet; `1.0.0` in `package.json` is the baseline package version.
 
 ### Release Checklist
 
