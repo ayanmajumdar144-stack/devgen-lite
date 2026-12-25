@@ -5,6 +5,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import * as util from 'node:util';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -16,9 +17,10 @@ import { assertTestRequestAllowed, OBSERVATION_TOOLS } from './mcp-test-policy.j
 import { INTERACTION_SMOKE_REQUESTS, OBSERVATION_SMOKE_REQUESTS } from './mcp-smoke-plan.js';
 import { FrictionLogger } from '../mcp/friction-logger.js';
 import { TouchEngine } from '../touch/touch-engine.js';
-import { ClipboardHelper } from '../touch/clipboard-helper.js';
+import { ClipboardHelper, ClipboardHelperError, MAX_CLIPBOARD_BYTES } from '../touch/clipboard-helper.js';
+import { PinchHelper } from '../touch/pinch-helper.js';
 import { InspectHelper } from '../touch/inspect-helper.js';
-import { DexDeployer } from '../touch/dex-deployer.js';
+import { DexDeployer, DexDeploymentError } from '../touch/dex-deployer.js';
 import { SubconsciousAnomalyRadar } from '../device/crash-radar.js';
 import type { ServerContext } from '../mcp/handlers/handler-context.js';
 import { formatRadarAlert } from '../mcp/handlers/handler-context.js';
@@ -2282,5 +2284,388 @@ test('Distinct content-desc suppression on EditText, focused Compose/WebView Vie
   assert.equal(notFound.isError, true);
   assertAbsent(JSON.stringify(notFound), 'element-not-found error');
   assertAbsent(fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8'), 'friction.jsonl');
+});
+
+test('Phase 1: exact success tokens, 64 KiB UTF-8 clipboard limit, and typed non-swallowed errors', async (t) => {
+  const CLIP_SHA256 = '9e2edecee32ec680b32fc437db083f04a2d450c689eed0d9d629e141b898fe40';
+  const PINCH_SHA256 = 'ecef011d7a31be8c27326b043163b0ab1707eb93cea9b5e34c3710a8f9650a3a';
+  const SENTINEL = 'SYNTHETIC_CLIP_SECRET_948271';
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-phase1-'));
+  const prevLogDir = process.env.DEVGEN_FRICTION_LOG_DIR;
+  FrictionLogger.setBaseDir(root);
+  t.after(() => {
+    if (prevLogDir === undefined) delete process.env.DEVGEN_FRICTION_LOG_DIR;
+    else process.env.DEVGEN_FRICTION_LOG_DIR = prevLogDir;
+    FrictionLogger.setBaseDir(path.join(os.tmpdir(), 'devgen-friction-reset'));
+    fs.rmSync(root, { recursive: true, force: true });
+    ClipboardHelper.clearDeploymentCache();
+    PinchHelper.clearDeploymentCache();
+  });
+
+  // 1. Exact trimmed-line output validation helper & ClipboardHelper / PinchHelper behavior
+  for (const ok of [
+    'DEVGEN_CLIP_OK',
+    '  DEVGEN_CLIP_OK  \r\n',
+    'WARN: art notice\nDEVGEN_CLIP_OK\n',
+    'DevGenClip: initialized\nDEVGEN_CLIP_OK',
+    'DevGenPinch: ready\nDEVGEN_CLIP_OK',
+  ]) {
+    assert.equal(DexDeployer.hasExactOutputLine(ok, 'DEVGEN_CLIP_OK'), true, ok);
+  }
+  assert.equal(DexDeployer.hasExactOutputLine('DevGenPinch: ready\nDEVGEN_PINCH_OK', 'DEVGEN_PINCH_OK'), true);
+  for (const bad of [
+    '',
+    'NOT_DEVGEN_CLIP_OK',
+    'DEVGEN_CLIP_OK_EXTRA',
+    'PREFIX DEVGEN_CLIP_OK',
+    'DEVGEN_CLIP_OK SUFFIX',
+    'DEVGEN_CLIP_ERROR: failed\nDEVGEN_CLIP_OK',
+    'DEVGEN_CLIP_ERR:UNSUPPORTED_SIGNATURE\nDEVGEN_CLIP_OK',
+    'DEVGEN_CLIP_OK\nDevGenClip: setPrimaryClip method not found on IClipboard',
+    'Usage: DevGenClip <b64>\nDEVGEN_CLIP_OK',
+    'java.lang.SecurityException: denied\nDEVGEN_CLIP_OK',
+    'java.lang.IllegalArgumentException\nDEVGEN_CLIP_OK',
+    'com.example.BinderException\nDEVGEN_CLIP_OK',
+    'Caused by: something bad\nDEVGEN_CLIP_OK',
+    'AndroidRuntime: FATAL EXCEPTION\nDEVGEN_CLIP_OK',
+    'Exception in thread "main"\nDEVGEN_CLIP_OK',
+    'Segmentation fault\nDEVGEN_CLIP_OK',
+    'Aborted (core dumped)\nDEVGEN_CLIP_OK',
+    'Killed\nDEVGEN_CLIP_OK',
+    'FAILED: binder rejected\nDEVGEN_CLIP_OK',
+    '  at devgen.DevGenClip.main(DevGenClip.java:55)\nDEVGEN_CLIP_OK',
+  ]) {
+    assert.equal(DexDeployer.hasExactOutputLine(bad, 'DEVGEN_CLIP_OK'), false, bad);
+  }
+
+  // End-to-end mocked ClipboardHelper token checks
+  {
+    const serial = 'phase1-clip-tokens';
+    let helperOut = 'DEVGEN_CLIP_OK';
+    const bridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd.startsWith('sha256sum ')) return `${CLIP_SHA256}  /data/local/tmp/devgen-lite-clip.dex`;
+        if (cmd.includes('app_process')) return helperOut;
+        return '';
+      },
+    } as unknown as AdbBridge;
+    assert.equal(await ClipboardHelper.setClipboard(bridge, 'বাংলা', serial), true);
+    helperOut = '  DEVGEN_CLIP_OK  \r\n';
+    assert.equal(await ClipboardHelper.setClipboard(bridge, 'বাংলা', serial), true);
+    helperOut = 'WARNING: debug\nDEVGEN_CLIP_OK\n';
+    assert.equal(await ClipboardHelper.setClipboard(bridge, 'বাংলা', serial), true);
+    for (const badOut of ['NOT_DEVGEN_CLIP_OK', 'DEVGEN_CLIP_OK_EXTRA', 'DEVGEN_CLIP_OK extra', 'prefix DEVGEN_CLIP_OK']) {
+      helperOut = badOut;
+      assert.equal(await ClipboardHelper.setClipboard(bridge, 'বাংলা', serial), false, badOut);
+    }
+
+    // Output with helper error marker + DEVGEN_CLIP_OK must throw HELPER_REPORTED_ERROR without leaking sentinel
+    for (const errOut of [
+      `DEVGEN_CLIP_ERROR: ${SENTINEL}\nDEVGEN_CLIP_OK`,
+      `java.lang.IllegalArgumentException: ${SENTINEL}\nDEVGEN_CLIP_OK`,
+      `  at devgen.DevGenClip.main(DevGenClip.java:55)\nDEVGEN_CLIP_OK`,
+    ]) {
+      helperOut = errOut;
+      await assert.rejects(
+        ClipboardHelper.setClipboard(bridge, 'বাংলা', serial),
+        (err: unknown) => {
+          assert.ok(err instanceof ClipboardHelperError);
+          assert.equal(err.code, 'HELPER_REPORTED_ERROR');
+          assert.equal('cause' in err, false);
+          assert.equal(util.inspect(err).includes(SENTINEL), false);
+          return true;
+        }
+      );
+    }
+
+    // Missing/corrupt DEX output must throw DEX_MISSING_OR_CORRUPT and invalidate cache for next call
+    const cacheSerial = 'phase1-clip-cache-invalidation';
+    ClipboardHelper.clearDeploymentCache(cacheSerial);
+    let shaChecks = 0;
+    let deployCalls = 0;
+    let phase: 'first' | 'recovered' = 'first';
+    const cacheBridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd.startsWith('sha256sum ')) {
+          shaChecks++;
+          if (phase === 'first') return `${CLIP_SHA256}  /data/local/tmp/devgen-lite-clip.dex`;
+          return deployCalls > 0 ? `${CLIP_SHA256}  /data/local/tmp/devgen-lite-clip.dex` : '';
+        }
+        if (cmd.startsWith('command -v sha256sum')) return '/system/bin/sha256sum';
+        if (cmd.includes('base64 -d')) {
+          deployCalls++;
+          return '';
+        }
+        if (cmd.includes('app_process')) {
+          return phase === 'first'
+            ? `java.lang.ClassNotFoundException: devgen.DevGenClip ${SENTINEL}`
+            : 'DEVGEN_CLIP_OK';
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+    await assert.rejects(
+      ClipboardHelper.setClipboard(cacheBridge, 'বাংলা', cacheSerial),
+      (err: unknown) => {
+        assert.ok(err instanceof ClipboardHelperError);
+        assert.equal(err.code, 'DEX_MISSING_OR_CORRUPT');
+        assert.equal('cause' in err, false);
+        assert.equal(util.inspect(err).includes(SENTINEL), false);
+        return true;
+      }
+    );
+    assert.equal(shaChecks, 1);
+    assert.equal(deployCalls, 0);
+
+    phase = 'recovered';
+    assert.equal(await ClipboardHelper.setClipboard(cacheBridge, 'বাংলা', cacheSerial), true);
+    assert.ok(shaChecks >= 2, 'subsequent call after DEX_MISSING_OR_CORRUPT must re-verify deployment');
+    assert.equal(deployCalls, 1, 'subsequent call after DEX_MISSING_OR_CORRUPT must redeploy missing DEX');
+  }
+
+  // End-to-end mocked PinchHelper token checks & TouchEngine fallback on error-marker rejection
+  {
+    const serial = 'phase1-pinch-tokens';
+    let helperOut = 'DEVGEN_PINCH_OK';
+    const commands: string[] = [];
+    const bridge = {
+      resolveActiveSerial: async () => serial,
+      getResolution: async () => ({ width: 1000, height: 1200 }),
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_s: string, cmd: string) => {
+        commands.push(cmd);
+        if (cmd.startsWith('sha256sum ')) return `${PINCH_SHA256}  /data/local/tmp/devgen-lite-pinch.dex`;
+        if (cmd.includes('app_process')) return helperOut;
+        return '';
+      },
+    } as unknown as AdbBridge;
+    assert.equal(
+      await PinchHelper.pinch(bridge, serial, { x: 100, y: 100 }, { x: 50, y: 50 }, { x: 200, y: 200 }, { x: 250, y: 250 }, 300),
+      true
+    );
+    for (const badOut of ['NOT_DEVGEN_PINCH_OK', 'DEVGEN_PINCH_OK_EXTRA', 'DEVGEN_PINCH_ERROR: failed\nDEVGEN_PINCH_OK']) {
+      helperOut = badOut;
+      assert.equal(
+        await PinchHelper.pinch(bridge, serial, { x: 100, y: 100 }, { x: 50, y: 50 }, { x: 200, y: 200 }, { x: 250, y: 250 }, 300),
+        false,
+        badOut
+      );
+    }
+
+    // PinchHelper error-marker rejection triggers TouchEngine.pinch parallel_swipe_fallback
+    commands.length = 0;
+    helperOut = 'DEVGEN_PINCH_ERROR: rejected\nDEVGEN_PINCH_OK';
+    const engine = new TouchEngine(bridge);
+    const pinchRes = await engine.pinch('out', {}, serial);
+    assert.equal(pinchRes.dispatchMode, 'parallel_swipe_fallback');
+    assert.equal(commands.some((cmd) => cmd.includes('& wait')), true);
+  }
+
+  // 2. Strict 64 KiB UTF-8 payload cap: exact boundary allowed, +1 byte and multi-byte Unicode rejected pre-deploy
+  {
+    let shellCalls = 0;
+    const bridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        shellCalls++;
+        if (cmd.startsWith('sha256sum ')) return `${CLIP_SHA256}  /data/local/tmp/devgen-lite-clip.dex`;
+        if (cmd.includes('app_process')) return 'DEVGEN_CLIP_OK';
+        return '';
+      },
+    } as unknown as AdbBridge;
+
+    const exactAscii = 'a'.repeat(MAX_CLIPBOARD_BYTES);
+    assert.equal(Buffer.byteLength(exactAscii, 'utf8'), MAX_CLIPBOARD_BYTES);
+    assert.equal(await ClipboardHelper.setClipboard(bridge, exactAscii, 'phase1-size-ok'), true);
+    assert.ok(shellCalls >= 2);
+
+    shellCalls = 0;
+    const overAscii = `${SENTINEL}${'a'.repeat(MAX_CLIPBOARD_BYTES - SENTINEL.length + 1)}`;
+    assert.equal(Buffer.byteLength(overAscii, 'utf8'), MAX_CLIPBOARD_BYTES + 1);
+    await assert.rejects(
+      ClipboardHelper.setClipboard(bridge, overAscii, 'phase1-size-over'),
+      (err: unknown) => {
+        assert.ok(err instanceof ClipboardHelperError);
+        assert.equal(err.code, 'PAYLOAD_TOO_LARGE');
+        assert.match(err.message, /65537 bytes > 65536 bytes/);
+        assert.equal(err.message.includes(SENTINEL), false);
+        return true;
+      }
+    );
+    assert.equal(shellCalls, 0, 'oversized ASCII payload must fail before deploy or spawn');
+
+    // Bengali 'ক' is 3 UTF-8 bytes; 21,846 chars = 65,538 bytes despite length < 65,536
+    const bengaliBody = 'ক'.repeat(21_846);
+    assert.ok(bengaliBody.length < MAX_CLIPBOARD_BYTES);
+    assert.ok(Buffer.byteLength(bengaliBody, 'utf8') > MAX_CLIPBOARD_BYTES);
+    await assert.rejects(
+      ClipboardHelper.setClipboard(bridge, bengaliBody, 'phase1-unicode-over'),
+      (err: unknown) => {
+        assert.ok(err instanceof ClipboardHelperError);
+        assert.equal(err.code, 'PAYLOAD_TOO_LARGE');
+        assert.match(err.message, new RegExp(`${Buffer.byteLength(bengaliBody, 'utf8')} bytes > ${MAX_CLIPBOARD_BYTES} bytes`));
+        assert.equal(err.message.includes('ক'), false);
+        return true;
+      }
+    );
+    assert.equal(shellCalls, 0, 'oversized Unicode payload must fail before deploy or spawn');
+
+    // Unpaired UTF-16 surrogates encode to 3-byte U+FFFD in UTF-8 and must not bypass the 64 KiB cap
+    const surrogates = '\uD800'.repeat(21_846);
+    assert.equal(surrogates.length, 21_846);
+    assert.equal(Buffer.byteLength(surrogates, 'utf8'), 65_538);
+    await assert.rejects(
+      ClipboardHelper.setClipboard(bridge, surrogates, 'phase1-surrogate-over'),
+      (err: unknown) => {
+        assert.ok(err instanceof ClipboardHelperError);
+        assert.equal(err.code, 'PAYLOAD_TOO_LARGE');
+        assert.match(err.message, /65538 bytes > 65536 bytes/);
+        return true;
+      }
+    );
+    assert.equal(shellCalls, 0, 'oversized surrogate payload must fail before deploy or spawn');
+  }
+
+  // 3. DEX integrity failure is NOT swallowed by TouchEngine / MCP, and leaks no sentinel
+  {
+    const badHash = '0'.repeat(64);
+    const serial = 'phase1-dex-integrity';
+    ClipboardHelper.clearDeploymentCache(serial);
+    const bridge = {
+      resolveActiveSerial: async () => serial,
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd.startsWith('sha256sum ')) return `${badHash}  /data/local/tmp/devgen-lite-clip.dex`;
+        if (cmd.startsWith('command -v sha256sum')) return '/system/bin/sha256sum';
+        return '';
+      },
+      dumpUiHierarchy: async () => '<hierarchy><node package="com.example.app" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]"/></hierarchy>',
+      readScreenContext: async () => ({
+        xml: '<hierarchy><node package="com.example.app" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]"/></hierarchy>',
+        treePackage: 'com.example.app',
+        foregroundPackage: 'com.example.app',
+        foregroundActivity: 'MainActivity',
+        consistent: true,
+        settled: false,
+        settleLatencyMs: 5,
+        settleEvidence: 'UNCONFIRMED' as const,
+        hierarchyCapturedAt: Date.now(),
+      }),
+      getResolution: async () => ({ width: 1080, height: 1920 }),
+      getKeyboardState: async () => ({ isKeyboardOpen: false, keyboardHeight: 0, occludedY: 1920 }),
+      getFocusedApp: async () => ({ packageName: 'com.example.app', activityName: 'MainActivity' }),
+    } as unknown as AdbBridge;
+
+    const unicodeSecret = `বাংলা ${SENTINEL}`;
+    const engine = new TouchEngine(bridge);
+    await assert.rejects(
+      engine.inputText(unicodeSecret, { serial, verifyDelivery: false, dismissKeyboard: false }),
+      (err: unknown) => {
+        assert.ok(err instanceof ClipboardHelperError);
+        assert.equal(err.code, 'DEX_INTEGRITY_FAILED');
+        assert.equal('cause' in err, false);
+        assert.match(err.message, /sha256_mismatch/);
+        assert.doesNotMatch(err.message, /could not set device clipboard/i);
+        assert.equal(util.inspect(err).includes(SENTINEL), false);
+        return true;
+      }
+    );
+
+    // Direct DexDeployer throws typed DexDeploymentError with code & reason
+    const rawDeployer = new DexDeployer({
+      remotePath: '/data/local/tmp/devgen-lite-clip.dex',
+      base64: Buffer.from('test-dex', 'utf8').toString('base64'),
+    });
+    await assert.rejects(
+      rawDeployer.ensureDeployed(bridge, 'phase1-direct-deployer'),
+      (err: unknown) => {
+        assert.ok(err instanceof DexDeploymentError);
+        assert.equal(err.code, 'DEX_INTEGRITY_FAILED');
+        assert.equal(err.reason, 'sha256_mismatch');
+        assert.equal('cause' in err, false);
+        return true;
+      }
+    );
+
+    const server = new Server({ name: 'test', version: '1.0.0' }, { capabilities: { tools: {}, prompts: {} } });
+    const client = new Client({ name: 'client', version: '1.0.0' });
+    const app = Object.create(DevGenLiteMcpServer.prototype) as { registerHandlers(): void };
+    Object.assign(app, { server, bridge, touchEngine: engine });
+    app.registerHandlers();
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await server.connect(st);
+    await client.connect(ct);
+    try {
+      const res = await client.callTool({
+        name: 'devgen_lite_dispatch_gesture',
+        arguments: { action: 'text', text: unicodeSecret, targetPackage: 'com.example.app', verifyDelivery: false, dismissKeyboard: false },
+      });
+      const serialized = JSON.stringify(res);
+      assert.equal(res.isError, true);
+      assert.match(serialized, /sha256_mismatch/);
+      assert.equal(serialized.includes(SENTINEL), false);
+      const friction = fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8');
+      assert.equal(friction.includes(SENTINEL), false);
+      assert.equal(friction.includes(Buffer.from(unicodeSecret, 'utf8').toString('base64')), false);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  }
+
+  // 4. Unexpected deployment & execution errors are sanitized into typed content-free ClipboardHelperError
+  {
+    const deploySerial = 'phase1-deploy-err';
+    ClipboardHelper.clearDeploymentCache(deploySerial);
+    const deployErrBridge = {
+      executeShell: async () => {
+        throw new Error(`raw deploy error containing ${SENTINEL}`);
+      },
+    } as unknown as AdbBridge;
+    await assert.rejects(
+      ClipboardHelper.setClipboard(deployErrBridge, 'বাংলা', deploySerial),
+      (err: unknown) => {
+        assert.ok(err instanceof ClipboardHelperError);
+        assert.equal(err.code, 'DEX_DEPLOYMENT_FAILED');
+        assert.equal(err.message, 'Failed to deploy clipboard helper DEX to device.');
+        assert.equal('cause' in err, false);
+        assert.equal(util.inspect(err).includes(SENTINEL), false);
+        return true;
+      }
+    );
+
+    const execSerial = 'phase1-exec-err';
+    ClipboardHelper.clearDeploymentCache(execSerial);
+    let execError = new Error(`raw exec failure leaking ${SENTINEL}`);
+    const execErrBridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd.startsWith('sha256sum ')) return `${CLIP_SHA256}  /data/local/tmp/devgen-lite-clip.dex`;
+        if (cmd.includes('app_process')) throw execError;
+        return '';
+      },
+    } as unknown as AdbBridge;
+
+    await assert.rejects(
+      ClipboardHelper.setClipboard(execErrBridge, `বাংলা ${SENTINEL}`, execSerial),
+      (err: unknown) => {
+        assert.ok(err instanceof ClipboardHelperError);
+        assert.equal(err.code, 'HELPER_EXECUTION_FAILED');
+        assert.equal(err.message, 'Clipboard helper execution failed.');
+        assert.equal('cause' in err, false);
+        assert.equal(util.inspect(err).includes(SENTINEL), false);
+        return true;
+      }
+    );
+
+    execError = new Error('ADB command timed out after 15000ms [sensitive payload omitted]');
+    await assert.rejects(
+      ClipboardHelper.setClipboard(execErrBridge, `বাংলা ${SENTINEL}`, execSerial),
+      (err: unknown) => {
+        assert.ok(err instanceof ClipboardHelperError);
+        assert.equal(err.code, 'HELPER_EXECUTION_FAILED');
+        assert.equal(err.message, 'ADB command timed out after 15000ms [sensitive payload omitted]');
+        return true;
+      }
+    );
+  }
 });
 
