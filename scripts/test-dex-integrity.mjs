@@ -352,15 +352,21 @@ test('verifyProductionTargetConsistency rejects drift between manifest activeTar
       'try {',
       '  setOk = await ClipboardHelper.setClipboardWithStdin();',
       '} catch (err) {',
+      "  if (err.code === 'UNSUPPORTED_API_LEVEL') { const d = { reason: 'UNSUPPORTED_API_LEVEL' }; throw new TextInputError('CLIPBOARD_HELPER_FAILED', err.message); }",
       "  if (err.message === SHELL_V2_UNAVAILABLE_MESSAGE) { const d = { reason: 'SHELL_V2_UNAVAILABLE' }; throw new TextInputError('CLIPBOARD_HELPER_FAILED', err.message); }",
       '      }',
       '      if (setOk) {}',
     ].join('\n');
-    const validBridge = 'if (!hasShellV2) { throw new Error(SHELL_V2_UNAVAILABLE_MESSAGE); }\n';
+    const validBridge =
+      'export const CLEAN_ROOM_SUPPORTED_SDK_LEVELS: readonly number[] = Object.freeze([34]);\n' +
+      'if (!hasShellV2) { throw new Error(SHELL_V2_UNAVAILABLE_MESSAGE); }\n';
     const writeCleanWrapper = (entries) => {
       fs.writeFileSync(
         wrapperFile,
-        `const ACTIVE_CLIP_TARGET: 'legacyEmbedded' | 'cleanRoom' = 'cleanRoom';\nconst TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([${entries}]);\nclass ClipboardHelper { static async setClipboard() { await ensureDeployerSafe(legacyDeployer, b, s); } }\n`,
+        `const ACTIVE_CLIP_TARGET: 'legacyEmbedded' | 'cleanRoom' = 'cleanRoom';\n` +
+        `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([${entries}]);\n` +
+        `async function f() { await assertSupportedCleanRoomSdk(bridge, serial, options); await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions); }\n` +
+        `class ClipboardHelper { static async setClipboard() { await ensureDeployerSafe(legacyDeployer, b, s); } }\n`,
         'utf8'
       );
     };
@@ -401,6 +407,62 @@ test('verifyProductionTargetConsistency rejects drift between manifest activeTar
     assert.throws(
       () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
       /Invalid TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST entry/
+    );
+
+    // Malformed empty allowlist entries fail closed
+    for (const malformed of [',', ',,', `'${cleanSha}',,`, `'${cleanSha}', , '${cleanSha}'`, `, '${cleanSha}'`]) {
+      writeCleanWrapper(malformed);
+      assert.throws(
+        () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+        /malformed empty entry/,
+        `expected malformed allowlist [${malformed}] to be rejected`
+      );
+    }
+
+    // Single trailing comma after valid SHA-256 passes
+    writeCleanWrapper(`'${cleanSha}',`);
+    assert.deepEqual(verifyProductionTargetConsistency(tempRoot, cleanManifest()), {
+      activeTarget: 'cleanRoom',
+      allowlistEmpty: false,
+      allowlistCount: 1,
+    });
+
+    // Widened or missing API-level boundary fails
+    fs.writeFileSync(
+      bridgeFile,
+      validBridge.replace('[34]', '[33, 34]'),
+      'utf8'
+    );
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+      /CLEAN_ROOM_SUPPORTED_SDK_LEVELS/
+    );
+    fs.writeFileSync(bridgeFile, validBridge, 'utf8');
+
+    // SDK check placed AFTER DEX deployment fails
+    fs.writeFileSync(
+      wrapperFile,
+      `const ACTIVE_CLIP_TARGET: 'legacyEmbedded' | 'cleanRoom' = 'cleanRoom';\n` +
+      `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze(['${cleanSha}']);\n` +
+      `async function f() { await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions); await assertSupportedCleanRoomSdk(bridge, serial, options); }\n` +
+      `class ClipboardHelper { static async setClipboard() { await ensureDeployerSafe(legacyDeployer, b, s); } }\n`,
+      'utf8'
+    );
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+      /assertSupportedCleanRoomSdk strictly before ensureDeployerSafe/
+    );
+    writeCleanWrapper(`'${cleanSha}'`);
+
+    // Missing UNSUPPORTED_API_LEVEL handling in TouchEngine fails
+    fs.writeFileSync(
+      engineFile,
+      validEngine.replace("err.code === 'UNSUPPORTED_API_LEVEL'", "false"),
+      'utf8'
+    );
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+      /UNSUPPORTED_API_LEVEL/
     );
 
     // Missing isCleanRoomTargetActive routing fails

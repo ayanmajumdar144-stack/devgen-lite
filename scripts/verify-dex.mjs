@@ -65,15 +65,22 @@ function extractAndVerifyDexPayload({ rootDir, name, label, tsWrapper, base64Con
 
 /**
  * Parses the frozen string-array entries inside `TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST`.
- * Rejects comments, dynamic expressions, or non-hex values so only exact SHA-256 literals pass.
+ * Rejects comments, dynamic expressions, malformed empty entries, or non-hex values so only
+ * exact 64-char lowercase SHA-256 literals (with at most one trailing comma) pass.
  */
 function parseFrozenAllowlist(allowlistBody) {
   const trimmed = allowlistBody.trim();
   if (trimmed.length === 0) return [];
+  const body = trimmed.endsWith(',') ? trimmed.slice(0, -1).trim() : trimmed;
+  if (body.length === 0 || body.endsWith(',')) {
+    throw new Error('Invalid TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST syntax: malformed empty entry.');
+  }
   const entries = [];
-  for (const rawItem of trimmed.split(',')) {
+  for (const rawItem of body.split(',')) {
     const item = rawItem.trim();
-    if (item.length === 0) continue;
+    if (item.length === 0) {
+      throw new Error('Invalid TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST syntax: malformed empty entry.');
+    }
     const m = /^'([0-9a-f]{64})'$/.exec(item) ?? /^"([0-9a-f]{64})"$/.exec(item);
     if (!m) {
       throw new Error(
@@ -194,6 +201,31 @@ export function verifyProductionTargetConsistency(rootDir, manifest) {
     if (!/if\s*\(\s*!hasShellV2\s*\)\s*\{\s*throw\s+new\s+Error\(\s*SHELL_V2_UNAVAILABLE_MESSAGE\s*\)/.test(bridgeSource)) {
       throw new Error(
         'Fail-closed policy violation: AdbBridge.executeShellWithStdinResult must throw SHELL_V2_UNAVAILABLE_MESSAGE when shell_v2 is unavailable.'
+      );
+    }
+    if (
+      !/const\s+CLEAN_ROOM_SUPPORTED_SDK_LEVELS(?:\s*:[^=]+)?\s*=\s*Object\.freeze\(\s*\[\s*34\s*\]\s*\)/.test(
+        bridgeSource
+      )
+    ) {
+      throw new Error(
+        'Support-boundary policy violation: AdbBridge must restrict CLEAN_ROOM_SUPPORTED_SDK_LEVELS strictly to [34].'
+      );
+    }
+    const sdkCheckIdx = source.indexOf('await assertSupportedCleanRoomSdk(bridge, serial, options);');
+    const setDeployIdx = source.indexOf('await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions);');
+    if (sdkCheckIdx < 0 || setDeployIdx < 0 || sdkCheckIdx > setDeployIdx) {
+      throw new Error(
+        'Support-boundary policy violation: ClipboardHelper.setClipboardWithStdin must enforce assertSupportedCleanRoomSdk strictly before ensureDeployerSafe.'
+      );
+    }
+    if (
+      !/err\.code\s*===\s*'UNSUPPORTED_API_LEVEL'[\s\S]{0,300}reason:\s*'UNSUPPORTED_API_LEVEL'[\s\S]{0,200}throw\s+new\s+TextInputError/.test(
+        engineSource
+      )
+    ) {
+      throw new Error(
+        'Support-boundary policy violation: TouchEngine.inputText must fail closed with TextInputError and UNSUPPORTED_API_LEVEL on unsupported devices.'
       );
     }
 

@@ -717,6 +717,16 @@ export class TouchEngine {
           : await ClipboardHelper.setClipboard(this.bridge, normalizedText, activeSerial);
       } catch (err) {
         if (err instanceof ClipboardHelperError) {
+          if (nonce && err.code === 'UNSUPPORTED_API_LEVEL') {
+            const detail: ClipboardCleanupDetail = {
+              status: 'UNSUPPORTED',
+              reason: 'UNSUPPORTED_API_LEVEL',
+            };
+            throw new TextInputError('CLIPBOARD_HELPER_FAILED', err.message, {
+              clipboardCleanup: detail.status,
+              clipboardCleanupDetail: detail,
+            });
+          }
           if (nonce && err.code === 'HELPER_EXECUTION_FAILED') {
             if (err.message === SHELL_V2_UNAVAILABLE_MESSAGE) {
               const detail: ClipboardCleanupDetail = {

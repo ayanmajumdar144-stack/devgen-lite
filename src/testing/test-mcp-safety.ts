@@ -2820,6 +2820,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         adbCalls++;
         throw new Error('ADB must not be called');
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async () => {
         adbCalls++;
         throw new Error('ADB stdin must not be called');
@@ -2867,6 +2868,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         asciiCommands.push(cmd);
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async () => {
         throw new Error('ASCII path must not invoke shell -T stdin');
       },
@@ -3056,6 +3058,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         }
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string, stdinData: Buffer | string) => {
         if (cmd.includes(`CLASSPATH=${pathV1} app_process /data/local/tmp devgen.DevGenClip clear `)) {
           seenShellCmds.push(cmd);
@@ -3105,6 +3108,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd === `sha256sum ${pathV1} 2>/dev/null`) return `${dexV1.expectedSha256}  ${pathV1}`;
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async () => ({
         stdout: 'DEVGEN_CLIP_ERR:INVALID_BASE64\nDEVGEN_CLIP_OK',
         stderr: '',
@@ -3140,6 +3144,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd.includes(`> ${pathV2}`)) { present.add(pathV2); return ''; }
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string) => {
         invocations.push(cmd);
         return { stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 };
@@ -3173,6 +3178,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd.includes('base64 -d')) { uploadCalled = true; return ''; }
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async () => { appProcessCalled = true; return { stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 }; },
     } as unknown as AdbBridge;
 
@@ -3199,6 +3205,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd === `rm -f ${pathV2}`) { removed = true; return ''; }
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async () => { invoked = true; return { stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 }; },
     } as unknown as AdbBridge;
 
@@ -3286,6 +3293,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd === `sha256sum ${pathV2} 2>/dev/null`) { v2Probes++; return `${dexV2.expectedSha256}  ${pathV2}`; }
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string) => {
         if (failV1Next && cmd.includes(pathV1)) {
           failV1Next = false;
@@ -3326,6 +3334,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
       resolveActiveSerial: async () => serial,
       invalidateHierarchyCache: () => {},
       executeShell: async () => '',
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async () => ({ stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 }),
     } as unknown as AdbBridge;
     const origValidate = ClipboardHelper.validateCleanRoomArtifact;
@@ -3486,6 +3495,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
           if (cmd === `sha256sum ${pathV1} 2>/dev/null`) return `${dexV1.expectedSha256}  ${pathV1}`;
           return '';
         },
+        getSdkVersion: async () => 34,
         executeShellWithStdinResult: async () => tc.result,
       } as unknown as AdbBridge;
       await assert.rejects(
@@ -3504,6 +3514,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd === `sha256sum ${pathV1} 2>/dev/null`) return `${dexV1.expectedSha256}  ${pathV1}`;
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
     } as unknown as AdbBridge;
     assert.equal(
@@ -3517,6 +3528,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd === `sha256sum ${pathV1} 2>/dev/null`) return `${dexV1.expectedSha256}  ${pathV1}`;
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async () => {
         throw new Error(SHELL_V2_UNAVAILABLE_MESSAGE);
       },
@@ -3808,6 +3820,7 @@ test('PR-B: verification-first cleanup order, 1x 250ms retry, strict normalizati
         if (cmd === 'command -v sha256sum 2>/dev/null') return '/system/bin/sha256sum';
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string) => behavior(cmd),
     }) as unknown as AdbBridge;
 
@@ -4975,6 +4988,7 @@ test('Gate 4 Task 4: bounded recovery timeout budget, clamping, AbortSignal, she
         if (cmd === `sha256sum ${remotePath} 2>/dev/null`) return `${fakeDex.expectedSha256}  ${remotePath}`;
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string, _stdin: unknown, timeoutMs?: number, _sens?: boolean, signal?: AbortSignal) => {
         seen.push({ cmd, timeoutMs, hasSignal: Boolean(signal) });
         if (cmd === 'ps -ef') {
@@ -5004,6 +5018,7 @@ test('Gate 4 Task 4: bounded recovery timeout budget, clamping, AbortSignal, she
     const bridge = {
       executeShell: async (_s: string, cmd: string) =>
         cmd === `sha256sum ${remotePath} 2>/dev/null` ? `${fakeDex.expectedSha256}  ${remotePath}` : '',
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string) => {
         if (cmd === 'ps -ef') {
           clockOffset += 7800; // 200ms left < 250ms min step
@@ -5039,6 +5054,7 @@ test('Gate 4 Task 4: bounded recovery timeout budget, clamping, AbortSignal, she
         }
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string) => {
         if (cmd === 'ps -ef') {
           clockOffset += 2000;
@@ -5068,6 +5084,7 @@ test('Gate 4 Task 4: bounded recovery timeout budget, clamping, AbortSignal, she
         }
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string) => {
         if (cmd.includes('devgen.DevGenClip set ')) return { stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 };
         throw new Error('ADB command timed out after 500ms [sensitive payload omitted]');
@@ -5147,6 +5164,7 @@ test('Gate 4 Task 4: bounded recovery timeout budget, clamping, AbortSignal, she
     const bridge = {
       executeShell: async (_s: string, cmd: string) =>
         cmd === `sha256sum ${remotePath} 2>/dev/null` ? `${fakeDex.expectedSha256}  ${remotePath}` : '',
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string, _stdin: unknown, timeoutMs?: number) => {
         if (cmd.includes('devgen.DevGenClip set ')) {
           setTimeoutSeen = timeoutMs;
@@ -5185,6 +5203,7 @@ test('Gate 4 Task 4: bounded recovery timeout budget, clamping, AbortSignal, she
     const bridge = {
       executeShell: async (_s: string, cmd: string) =>
         cmd === `sha256sum ${remotePath} 2>/dev/null` ? `${fakeDex.expectedSha256}  ${remotePath}` : '',
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, _cmd: string, _stdin: unknown, timeoutMs?: number) => {
         clearTimeoutSeen = timeoutMs;
         return { stdout: 'DEVGEN_CLIP_CLEAR_OK', stderr: '', exitCode: 0 };
@@ -5484,6 +5503,7 @@ test('Gate 5 S4: isolated clean-room TouchEngine applies equivalent mirror TextV
         if (cmd.startsWith('sha256sum ')) return `${expectedSha}  ${cmd.split(/\s+/)[1]}\n`;
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string) => {
         if (cmd.includes('devgen.DevGenClip set ')) return { stdout: 'DEVGEN_CLIP_OK\n', stderr: '', exitCode: 0 };
         if (cmd.includes('devgen.DevGenClip clear ')) return { stdout: 'DEVGEN_CLIP_CLEAR_OK\n', stderr: '', exitCode: 0 };
@@ -5642,6 +5662,7 @@ test('Production promotion: default cleanRoom routing pins exact DEX 038 and fai
         if (cmd.startsWith('sha256sum ')) return `${expectedCleanSha}  ${expectedCleanPath}\n`;
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string) => {
         if (cmd.includes('devgen.DevGenClip set ')) {
           setCmd = cmd;
@@ -5674,6 +5695,7 @@ test('Production promotion: default cleanRoom routing pins exact DEX 038 and fai
         if (cmd.startsWith('sha256sum ')) return `${expectedCleanSha}  ${expectedCleanPath}\n`;
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async () => {
         throw new Error(SHELL_V2_UNAVAILABLE_MESSAGE);
       },
@@ -5701,6 +5723,132 @@ test('Production promotion: default cleanRoom routing pins exact DEX 038 and fai
       }),
       (err: unknown) => err instanceof TextInputError && err.code === 'CLIPBOARD_HELPER_FAILED'
     );
+  } finally {
+    ClipboardHelper.setClipboard = origLegacySet;
+    ClipboardHelper.clearDeploymentCache();
+  }
+});
+
+test('PR #27 support boundary: clean-room enforces Android 14 (API 34) fail-closed before DEX deploy or clipboard mutation', async () => {
+  const expectedCleanSha = 'a421045dd0a8ab2e13f11eb6c31c4bff066e2add5d49b4b25594acbbd41cd231';
+  const expectedCleanPath = `/data/local/tmp/devgen-lite-clip-cleanroom-${expectedCleanSha}.dex`;
+  const origLegacySet = ClipboardHelper.setClipboard;
+  let legacyCalls = 0;
+  ClipboardHelper.setClipboard = async () => { legacyCalls++; return true; };
+
+  try {
+    // 1. API 34 + shell_v2: eligible (succeeds and clears)
+    const api34Bridge = {
+      resolveActiveSerial: async () => 'sdk-34-ok',
+      invalidateHierarchyCache: () => {},
+      getSdkVersion: async () => 34,
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd.startsWith('sha256sum ')) return `${expectedCleanSha}  ${expectedCleanPath}\n`;
+        return '';
+      },
+      executeShellWithStdinResult: async (_s: string, cmd: string) => {
+        if (cmd.includes('devgen.DevGenClip set ')) return { stdout: 'DEVGEN_CLIP_OK\n', stderr: '', exitCode: 0 };
+        if (cmd.includes('devgen.DevGenClip clear ')) return { stdout: 'DEVGEN_CLIP_CLEAR_OK\n', stderr: '', exitCode: 0 };
+        throw new Error(`unexpected cmd: ${cmd}`);
+      },
+    } as unknown as AdbBridge;
+    const okRes = await new TouchEngine(api34Bridge).inputText('Boundary-বাংলা-34', {
+      verifyDelivery: false,
+      dismissKeyboard: false,
+    });
+    assert.equal(okRes.success, true);
+    assert.equal(okRes.clipboardCleanup, 'CLEARED');
+
+    // 2. API 34 without shell_v2: fails closed with SHELL_V2_UNAVAILABLE (not UNSUPPORTED_API_LEVEL)
+    let noV2Paste = 0;
+    const api34NoV2 = {
+      resolveActiveSerial: async () => 'sdk-34-nov2',
+      invalidateHierarchyCache: () => {},
+      getSdkVersion: async () => 34,
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === 'input keyevent 279') noV2Paste++;
+        if (cmd.startsWith('sha256sum ')) return `${expectedCleanSha}  ${expectedCleanPath}\n`;
+        return '';
+      },
+      executeShellWithStdinResult: async () => {
+        throw new Error(SHELL_V2_UNAVAILABLE_MESSAGE);
+      },
+    } as unknown as AdbBridge;
+    await assert.rejects(
+      new TouchEngine(api34NoV2).inputText('Boundary-বাংলা-nov2', { verifyDelivery: false, dismissKeyboard: false }),
+      (err: unknown) =>
+        err instanceof TextInputError &&
+        err.code === 'CLIPBOARD_HELPER_FAILED' &&
+        err.clipboardCleanup === 'UNSUPPORTED' &&
+        err.clipboardCleanupDetail?.reason === 'SHELL_V2_UNAVAILABLE'
+    );
+    assert.equal(noV2Paste, 0);
+
+    // 3-5. API < 34, API > 34, and unknown API level: fail closed BEFORE DEX deploy, clipboard write, or paste
+    const rejectedCases: Array<{ label: string; sdk: number | undefined }> = [
+      { label: 'api-26', sdk: 26 },
+      { label: 'api-33', sdk: 33 },
+      { label: 'api-35', sdk: 35 },
+      { label: 'api-36', sdk: 36 },
+      { label: 'api-unknown', sdk: undefined },
+    ];
+    for (const tc of rejectedCases) {
+      let deployOrPasteCalls = 0;
+      let stdinCalls = 0;
+      const rejectedBridge = {
+        resolveActiveSerial: async () => tc.label,
+        invalidateHierarchyCache: () => {},
+        getSdkVersion: async () => tc.sdk,
+        executeShell: async () => { deployOrPasteCalls++; throw new Error('must not deploy DEX or paste'); },
+        executeShellWithStdinResult: async () => { stdinCalls++; throw new Error('must not invoke clipboard helper'); },
+      } as unknown as AdbBridge;
+
+      await assert.rejects(
+        new TouchEngine(rejectedBridge).inputText('Boundary-বাংলা-reject', {
+          verifyDelivery: false,
+          dismissKeyboard: false,
+        }),
+        (err: unknown) =>
+          err instanceof TextInputError &&
+          err.code === 'CLIPBOARD_HELPER_FAILED' &&
+          err.clipboardCleanup === 'UNSUPPORTED' &&
+          err.clipboardCleanupDetail?.reason === 'UNSUPPORTED_API_LEVEL' &&
+          !err.message.includes('Boundary-বাংলা-reject'),
+        `expected ${tc.label} to fail closed with UNSUPPORTED_API_LEVEL`
+      );
+      const clearDetail = await ClipboardHelper.clearClipboardWithDetail(
+        rejectedBridge,
+        tc.label,
+        ClipboardHelper.generateNonce()
+      );
+      assert.deepEqual(clearDetail, { status: 'UNSUPPORTED', reason: 'UNSUPPORTED_API_LEVEL' });
+      assert.equal(deployOrPasteCalls, 0, `${tc.label}: zero DEX deploy or paste events allowed`);
+      assert.equal(stdinCalls, 0, `${tc.label}: zero clipboard stdin writes allowed`);
+    }
+    assert.equal(legacyCalls, 0, 'unsupported API levels must never silently fall back to legacyEmbedded');
+
+    // 6. AdbBridge.getSdkVersion() strict parsing, caching valid positive int only, non-positive timeout guard
+    const probeBridge = new AdbBridge({ adbPath: '__DISABLED__', defaultTimeoutMs: 5000 });
+    let calls = 0;
+    const responses = ['', 'unknown', '0', '-5', '34\n'];
+    probeBridge.executeShell = async (_s, cmd) => {
+      assert.equal(cmd, 'getprop ro.build.version.sdk');
+      return responses[calls++] ?? '34\n';
+    };
+    assert.equal(await probeBridge.getSdkVersion('sdk-parse'), undefined);
+    assert.equal(await probeBridge.getSdkVersion('sdk-parse'), undefined);
+    assert.equal(await probeBridge.getSdkVersion('sdk-parse'), undefined);
+    assert.equal(await probeBridge.getSdkVersion('sdk-parse'), undefined);
+    assert.equal(await probeBridge.getSdkVersion('sdk-parse'), 34);
+    assert.equal(calls, 5, 'invalid/empty API outputs must not be cached');
+    assert.equal(await probeBridge.getSdkVersion('sdk-parse'), 34);
+    assert.equal(calls, 5, 'valid positive API integer must be cached');
+    assert.equal(await probeBridge.getSdkVersion('sdk-parse', { timeoutMs: 0 }), 34, 'cached fast path skips timeout probe');
+    await assert.rejects(
+      probeBridge.getSdkVersion('sdk-uncached-zero', { timeoutMs: 0 }),
+      /^Error: ADB command timed out after 0ms \[sensitive payload omitted\]$/
+    );
+    assert.equal(calls, 5, 'non-positive timeout must reject before spawning getprop probe');
   } finally {
     ClipboardHelper.setClipboard = origLegacySet;
     ClipboardHelper.clearDeploymentCache();
