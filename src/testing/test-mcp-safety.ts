@@ -2063,9 +2063,11 @@ test('Phase 1 privacy: centralized redaction protects password and editable fiel
         return '';
       };
       await assert.rejects(b2.dumpUiHierarchy('clean-dev-2', { forceFresh: true }), /dump failed/);
-      const dump2Match = /uiautomator dump --compressed (\/data\/local\/tmp\/devgen_dump_clean-dev-2_[0-9a-f]{32}\.xml)/.exec(cmds2[0] ?? '');
-      assert.ok(dump2Match, 'Attempt 2 must use a per-invocation 32-hex temp dump path');
-      assert.ok(cmds2.some((c) => c === `rm -f ${dump2Match[1]}`), 'Attempt 2 failure must clean up its exact temp XML');
+      const dump2MatchA = /uiautomator dump --compressed (\/data\/local\/tmp\/devgen_dump_clean-dev-2_[0-9a-f]{32}\.xml)/.exec(cmds2[0] ?? '');
+      const dump2MatchB = /uiautomator dump (\/data\/local\/tmp\/devgen_dump_clean-dev-2_[0-9a-f]{32}\.xml)/.exec(cmds2[1] ?? '');
+      assert.ok(dump2MatchA && dump2MatchB, 'Stage 1 and Stage 2 must each use a 32-hex temp dump path');
+      assert.notEqual(dump2MatchA[1], dump2MatchB[1], 'Stage 1 and Stage 2 must use distinct temp dump paths');
+      assert.ok(cmds2.some((c) => c === `rm -f ${dump2MatchA[1]} ${dump2MatchB[1]}`), 'Attempt 2 failure must clean up both exact temp XML paths');
 
       // Fast path success does NOT invoke rm -f
       InspectHelper.dumpHierarchy = async () => '<hierarchy><node text="fast"/></hierarchy>';
@@ -4591,12 +4593,67 @@ test('Gate 4 Task 1: per-invocation CSPRNG temp dump paths isolate concurrent du
     const firstDump = dumpPathPattern(serial).exec(cmds[0]?.cmd ?? '');
     const secondDump = dumpPathPattern(serial).exec(cmds[1]?.cmd ?? '');
     assert.ok(firstDump && secondDump, 'timeout attempts must use unique 32-hex dump paths');
-    assert.equal(firstDump[1], secondDump[1], 'Stage 1 and Stage 2 of one invocation share that invocation path');
+    assert.notEqual(firstDump[1], secondDump[1], 'Stage 1 and Stage 2 must use distinct CSPRNG temp paths');
     const rmCmd = cmds.find((c) => c.cmd.startsWith('rm -f '));
     assert.ok(rmCmd, 'timeout path must attempt bounded cleanup');
-    assert.equal(rmCmd.cmd, `rm -f ${firstDump[1]}`, 'timeout cleanup must delete only its exact invocation file');
+    assert.equal(rmCmd.cmd, `rm -f ${firstDump[1]} ${secondDump[1]}`, 'timeout cleanup must delete only its exact attempt files');
     assert.equal(rmCmd.hasSignal, false);
     assert.equal(rmCmd.timeoutMs, 2000);
+  }
+
+  // 3. Same-invocation race: late Stage 1 write after Stage 2 starts & completes cannot contaminate Stage 2 or cache
+  {
+    const serial = 'g4-t1-stage1-late';
+    const b = new AdbBridge();
+    const remoteFiles = new Map<string, string>();
+    const rmCmds: Array<{ cmd: string; hasSignal: boolean; timeoutMs?: number }> = [];
+    let stage1Path = '';
+    let stage2Path = '';
+    let lateStage1Write: (() => void) | undefined;
+
+    b.executeShell = async (_s, cmd, timeoutMs, _sensitive, signal) => {
+      if (cmd.includes('uiautomator dump --compressed')) {
+        const m = dumpPathPattern(serial).exec(cmd);
+        assert.ok(m);
+        stage1Path = m[1];
+        lateStage1Write = () => {
+          remoteFiles.set(stage1Path, '<hierarchy><node text="stale-stage1"/></hierarchy>');
+        };
+        throw new Error('ADB command timed out after 1000ms [sensitive payload omitted]');
+      }
+      if (cmd.includes('uiautomator dump ')) {
+        const m = dumpPathPattern(serial).exec(cmd);
+        assert.ok(m);
+        stage2Path = m[1];
+        assert.notEqual(stage2Path, stage1Path, 'Stage 2 must not reuse Stage 1 temp path');
+        // Stage 1 remote process writes stale content into stage1Path WHILE Stage 2 is running.
+        lateStage1Write?.();
+        remoteFiles.set(stage2Path, '<hierarchy><node text="fresh-stage2"/></hierarchy>');
+        return remoteFiles.get(stage2Path)!;
+      }
+      if (cmd.startsWith('rm -f ')) {
+        assert.equal(cmd.includes('*'), false, 'cleanup must never use wildcards');
+        rmCmds.push({ cmd, hasSignal: Boolean(signal), timeoutMs });
+        for (const p of cmd.slice('rm -f '.length).split(' ')) {
+          remoteFiles.delete(p);
+        }
+        return '';
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    };
+
+    const xml = await b.dumpUiHierarchy(serial, { forceFresh: true });
+    assert.match(xml, /fresh-stage2/, 'Stage 2 result must not be contaminated by late Stage 1 write');
+    assert.equal(rmCmds.length, 1);
+    assert.equal(rmCmds[0].cmd, `rm -f ${stage1Path} ${stage2Path}`);
+    assert.equal(rmCmds[0].hasSignal, false);
+    assert.equal(rmCmds[0].timeoutMs, 2000);
+    assert.equal(remoteFiles.size, 0, 'both exact attempt files must be removed');
+
+    // Simulate an even later Stage 1 write after Stage 2 has completed & returned.
+    lateStage1Write?.();
+    const cached = await b.dumpUiHierarchy(serial, { forceFresh: false });
+    assert.match(cached, /fresh-stage2/, 'post-completion late Stage 1 write must not affect cache');
   }
 });
 
