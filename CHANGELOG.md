@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-26
+
+### Changed
+- Promoted reproducible clean-room `DevGenClip` **DEX 038** (`8,556` bytes, SHA-256 `a421045dd0a8ab2e13f11eb6c31c4bff066e2add5d49b4b25594acbbd41cd231`) as the active production clipboard target (`ACTIVE_CLIP_TARGET = 'cleanRoom'`, pinned in `TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST`). Legacy `DevGenClip` DEX 035 (`2,948` bytes) is retained only for internal explicit opt-out and rollback.
+- Updated `src/mcp/server.ts` to derive `MCP_SERVER_VERSION` dynamically from `package.json` (`1.0.1`) instead of using a hardcoded `'1.0.0'` string, with `package.json` and `package-lock.json` bumped to `1.0.1`.
+- Expanded automated tests, Node.js `22.x` / `24.x` CI checks, DEX reproducibility verification, and controlled physical-device validation on Xiaomi Pad 6 (Android 14 / API 34, HyperOS `OS2.0`).
+
+### Fixed
+- Hardened clipboard SET, ambiguous-SET recovery, and cleanup lifecycles with bounded timeout budgets, nonce-guarded metadata-only cleanup, normalized `TextInputError` reporting, and per-attempt CSPRNG UI hierarchy dump paths to isolate Stage 1 / Stage 2 operations.
+
+### Security
+- Enforced strict Android API 34 (`ro.build.version.sdk === 34`) and ADB `shell_v2` requirements before DEX deployment or clipboard mutation on both SET and CLEAR paths; unsupported environments fail closed (`UNSUPPORTED_API_LEVEL` / `SHELL_V2_UNAVAILABLE`) with no silent fallback to `legacyEmbedded`.
+- Tightened `verificationSnapshot.xml` privacy redaction with exact-value and targeted embedded-substring (`>= 8` Unicode code points) masking for unfocused mirrored `TextView` nodes.
+- Added regression checks asserting that the real stdio MCP handshake reports `devgen-lite-mcp-server@1.0.1` matching `package.json`.
+
+### Known Limitations
+- Physical-device validation is limited to **Xiaomi Pad 6, Android 14 / API 34 (HyperOS `OS2.0`)**.
+- Non-`shell_v2` and non-API-34 environments fail closed on the clean-room clipboard path.
+- The separate destructive fresh-nonce `set`→replace→`clear` verification remains **`BLOCKED`** pending explicit clipboard-empty confirmation and is not described as passed.
+
 ## [1.0.0] - 2026-12-26
 
 ### Added
