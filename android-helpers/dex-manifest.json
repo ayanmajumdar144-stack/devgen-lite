@@ -20,10 +20,10 @@
         "sha256": "9e2edecee32ec680b32fc437db083f04a2d450c689eed0d9d629e141b898fe40"
       },
       "cleanRoom": {
-        "status": "pending_ci_reproducibility_build",
-        "dexVersion": null,
-        "byteSize": null,
-        "sha256": null
+        "status": "ci_reproducible_pending_device_validation",
+        "dexVersion": "038",
+        "byteSize": 8556,
+        "sha256": "a421045dd0a8ab2e13f11eb6c31c4bff066e2add5d49b4b25594acbbd41cd231"
       }
     }
   }

@@ -14,7 +14,11 @@ Pinned in `android-helpers/dex-manifest.json` (built reproducibly in GitHub Acti
 
 ## Status & Privacy Limitations
 
-The embedded `DEVGEN_LITE_CLIP_DEX_BASE64` payload in `src/touch/clipboard-helper.ts` remains the verified legacy DEX until the CI JDK 17 reproducibility workflow and Android API 26–35 emulator checks pass.
+- **Source / CI build reproducibility:** **Verified** (double-build byte-for-byte identical on `main` commit `c5efcc2f91d5193ea4f7b52a66b1108fcf781a9d`, workflow run `51901644862`: `DEX 038`, `8,556 B`, `sha256=a421045dd0a8ab2e13f11eb6c31c4bff066e2add5d49b4b25594acbbd41cd231`).
+- **Static DEX policy scan (`dexdump -d`):** **Passed** in CI.
+- **Android runtime validation:** **Pending** (not yet verified on a physical Android device).
+- **Xiaomi Pad 6 compatibility:** **Pending** (requires separate explicit approval).
+- **Production promotion:** **Not enabled** (`activeTarget` remains `"legacyEmbedded"`, `TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST` remains empty, and `DEVGEN_LITE_CLIP_DEX_BASE64` remains the active legacy DEX).
 
 `ClipDescription.EXTRA_IS_SENSITIVE` hides the Android 13+ system clipboard preview overlay and signals compliant IMEs, and nonce-guarded `clearPrimaryClip` reduces the persistence window without overwriting newer user clipboard entries. However, neither mechanism can guarantee removal from third-party keyboard (IME) clipboard histories or clipboard manager apps that snapshot changes immediately upon `setPrimaryClip`.
 

@@ -77,8 +77,10 @@ const SANITIZED_ADB_FAILURE_REGEX = /^ADB command failed \[sensitive payload omi
  * D8 metadata: version 8.6.2-dev, compilation-mode debug, min-api 1, has-checksums false.
  * Calls java.util.Base64 (effective runtime floor API 26 / Android 8.0+) and invokes
  * IClipboard.setPrimaryClip via ServiceManager reflection under shell UID (2000).
- * Known limitations: original .java source is not bundled; bytecode handles 5-, 4-, 2-, and
- * fallback 1-argument setPrimaryClip signatures (missing the 3-argument Android 10/11 signature).
+ * Known limitations: original .java source for this legacy binary is not bundled (a clean-room
+ * replacement source exists at android-helpers/src/devgen/DevGenClip.java and is not yet promoted);
+ * legacy bytecode handles 5-, 4-, 2-, and fallback 1-argument setPrimaryClip signatures (missing the
+ * 3-argument Android 10/11 signature).
  * Source Java compiler level cannot be verified from DEX metadata.
  */
 const DEVGEN_LITE_CLIP_DEX_BASE64 =

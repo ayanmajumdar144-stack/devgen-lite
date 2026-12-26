@@ -52,7 +52,7 @@ flowchart LR
 ```
 
 - **Stateless execution:** No persistent app topology cache, operational modes, or disk-backed route graph. Calls targeting the same device `serial` execute strictly FIFO to prevent touch interleaving; distinct serials execute in parallel.
-- **On-device helpers:** Three single-class `.dex` helpers (`devgen.DevGenClip`, `devgen.DevGenInspect`, `devgen.DevGenPinch`) are deployed to `/data/local/tmp/` with read-only permissions (`chmod 444`) and SHA-256 verification via `sha256sum` (falling back to strict `wc -c` byte-size verification only when `sha256sum` is unavailable), and run via `app_process` under shell UID (2000).
+- **On-device helpers:** Three single-class `.dex` helpers (`devgen.DevGenClip`, `devgen.DevGenInspect`, `devgen.DevGenPinch`) are deployed to `/data/local/tmp/` with read-only permissions (`chmod 444`) and SHA-256 verification via `sha256sum`, and run via `app_process` under shell UID (2000). Legacy embedded helpers fall back to strict `wc -c` byte-size verification only when `sha256sum` is unavailable; clean-room `DevGenClip` deployments use immutable SHA-256-derived remote paths, require strict single-line `sha256sum` verification with **no** `wc -c` fallback, and remain disabled pending physical-device validation.
 - See [ARCHITECTURE.md](ARCHITECTURE.md) for the full sequence diagram, module responsibilities, error handling, and security boundaries.
 
 ---
@@ -221,7 +221,7 @@ The default device harness (`npm run test-mcp`) uses a reviewed no-touch request
 - **Discovery & statelessness:** Eligible-label exhaustion does not prove full app coverage. Exploration can activate state-changing controls; no semantic safety screening is performed. Traversal stack and attempted labels are call-local: automatic frontier resume is not supported. New explorations start fresh.
 - **Motion evidence:** Profiles match pixel-change traces against presets and do not recover original animation parameters or physical displacement. `liveEvidence` explains inspection eligibility or rejection. `evidenceBoundary` exposes motion limits and live observation boundaries. Correspondence, build freshness, and visual/behavioral parity remain unverified.
 - **Telemetry:** `NOMINAL` means implemented checks reported no deviations; coverage is incomplete. Missing metrics are reported as not measured with their reason, never as `0`. Launch-speed benchmarking force-stops the target package.
-- **Embedded DEX binaries:** Three first-party precompiled Android `.dex` helpers (`devgen.DevGenClip`, `devgen.DevGenInspect`, `devgen.DevGenPinch`) are included and redistributed under the MIT License (`src/touch/clipboard-helper.ts`, `src/touch/inspect-helper.ts`, `src/touch/pinch-helper.ts`). Their original `.java` source files are not currently bundled in this repository.
+- **Embedded DEX binaries & clean-room source:** Three first-party precompiled legacy Android `.dex` helpers (`devgen.DevGenClip`, `devgen.DevGenInspect`, `devgen.DevGenPinch`) are included and redistributed under the MIT License (`src/touch/clipboard-helper.ts`, `src/touch/inspect-helper.ts`, `src/touch/pinch-helper.ts`); their original `.java` sources are not bundled. A clean-room replacement source (`android-helpers/src/devgen/DevGenClip.java`) is now included and builds reproducibly in CI (`DEX 038`, `8,556 B`, static `dexdump -d` policy scan passed), but is **not yet promoted** and remains disabled in production pending Xiaomi Pad 6 runtime validation. `DevGenInspect` and `DevGenPinch` Java sources remain absent.
 
 ---
 
