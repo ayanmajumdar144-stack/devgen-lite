@@ -1,3 +1,4 @@
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -1000,7 +1001,10 @@ export class AdbBridge {
     ensureActive();
 
     const sanitizedSerial = serial.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const dumpPath = `/data/local/tmp/devgen_dump_${sanitizedSerial}.xml`;
+    // Per-invocation CSPRNG suffix isolates concurrent dumps and late remote writes after host-side ADB abort,
+    // which does not guarantee immediate termination of an already-running remote uiautomator process.
+    const invocationId = crypto.randomBytes(16).toString('hex');
+    const dumpPath = `/data/local/tmp/devgen_dump_${sanitizedSerial}_${invocationId}.xml`;
     let wroteDumpFile = false;
     try {
       try {
