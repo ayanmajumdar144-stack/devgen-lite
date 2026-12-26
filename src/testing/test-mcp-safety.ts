@@ -2885,6 +2885,70 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
   t.after(() => {
     ClipboardHelper.isCleanRoomTargetActive = originalTargetCheck;
   });
+  // Legacy selector + no per-call flag must retain the legacy clipboard path.
+  ClipboardHelper.isCleanRoomTargetActive = () => false;
+  {
+    const originalLegacySet = ClipboardHelper.setClipboard;
+    const originalStdinSet = ClipboardHelper.setClipboardWithStdin;
+    let legacySetCalls = 0;
+    let stdinSetCalls = 0;
+    const commands: string[] = [];
+    ClipboardHelper.setClipboard = async () => { legacySetCalls++; };
+    ClipboardHelper.setClipboardWithStdin = async () => { stdinSetCalls++; return true; };
+    const bridge = {
+      resolveActiveSerial: async () => 'legacy-route-serial',
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_serial: string, command: string) => {
+        commands.push(command);
+        return '';
+      },
+    } as unknown as AdbBridge;
+    try {
+      const result = await new TouchEngine(bridge).inputText('বাংলা legacy-default', {
+        verifyDelivery: false,
+        dismissKeyboard: false,
+        clearClipboardAfterPaste: false,
+      });
+      assert.equal(result.success, true);
+      assert.equal(legacySetCalls, 1);
+      assert.equal(stdinSetCalls, 0);
+      assert.ok(commands.includes('input keyevent 279'));
+    } finally {
+      ClipboardHelper.setClipboard = originalLegacySet;
+      ClipboardHelper.setClipboardWithStdin = originalStdinSet;
+    }
+  }
+
+  // An explicit false remains a caller opt-out even when the production selector is active.
+  ClipboardHelper.isCleanRoomTargetActive = () => true;
+  {
+    const originalLegacySet = ClipboardHelper.setClipboard;
+    const originalStdinSet = ClipboardHelper.setClipboardWithStdin;
+    let legacySetCalls = 0;
+    let stdinSetCalls = 0;
+    ClipboardHelper.setClipboard = async () => { legacySetCalls++; };
+    ClipboardHelper.setClipboardWithStdin = async () => { stdinSetCalls++; return true; };
+    const bridge = {
+      resolveActiveSerial: async () => 'legacy-optout-serial',
+      invalidateHierarchyCache: () => {},
+      executeShell: async () => '',
+    } as unknown as AdbBridge;
+    try {
+      const result = await new TouchEngine(bridge).inputText('বাংলা explicit-optout', {
+        verifyDelivery: false,
+        dismissKeyboard: false,
+        useCleanRoomClipboard: false,
+        clearClipboardAfterPaste: false,
+      });
+      assert.equal(result.success, true);
+      assert.equal(legacySetCalls, 1);
+      assert.equal(stdinSetCalls, 0);
+    } finally {
+      ClipboardHelper.setClipboard = originalLegacySet;
+      ClipboardHelper.setClipboardWithStdin = originalStdinSet;
+    }
+  }
+
   ClipboardHelper.isCleanRoomTargetActive = () => true;
   {
     const originalValidate = ClipboardHelper.validateCleanRoomArtifact;
