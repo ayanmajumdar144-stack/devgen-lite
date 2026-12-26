@@ -15,7 +15,9 @@ import {
   AdbBridge,
   SHELL_V2_UNAVAILABLE_MESSAGE,
   buildShellV2StdinArgs,
+  createAbortError,
   executeShellV2Process,
+  isAbortError,
   parseShellV2Feature,
 } from '../device/adb-bridge.js';
 import { DevGenLiteMcpServer } from '../mcp/server.js';
@@ -3981,6 +3983,258 @@ test('PR-B deadline: 1500ms total verification wall-clock cap, retry gating, lat
     assert.equal(res.clipboardCleanup, 'CLEARED');
     assert.deepEqual(events, ['set', 'paste', 'verify_1', 'clear']);
     assert.match(res.details, /verification deadline exceeded/i);
+  }
+});
+
+test('PR-B cancellation: AbortSignal cancels underlying ADB process, blocks fallback dumps, cleans temp files, and rejects late results', async (t) => {
+  const origDump = InspectHelper.dumpHierarchy;
+  const origValidate = ClipboardHelper.validateCleanRoomArtifact;
+  const origSet = ClipboardHelper.setClipboardWithStdin;
+  const origClearDetail = ClipboardHelper.clearClipboardWithDetail;
+  const realDateNow = Date.now;
+
+  t.after(() => {
+    Date.now = realDateNow;
+    InspectHelper.dumpHierarchy = origDump;
+    InspectHelper.clearDeploymentCache();
+    ClipboardHelper.validateCleanRoomArtifact = origValidate;
+    ClipboardHelper.setClipboardWithStdin = origSet;
+    ClipboardHelper.clearClipboardWithDetail = origClearDetail;
+  });
+
+  // 1. Real subprocess cancellation via AdbBridge.exec()
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-prb-abort-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const startedFile = path.join(dir, 'started');
+    const finishedFile = path.join(dir, 'finished');
+    const scriptFile = path.join(dir, 'hang.mjs');
+    fs.writeFileSync(
+      scriptFile,
+      `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(startedFile)}, String(process.pid)); setTimeout(() => { fs.writeFileSync(${JSON.stringify(finishedFile)}, 'done'); console.log('<hierarchy/>'); }, 10000);`,
+      'utf8'
+    );
+    const bridge = new AdbBridge({ adbPath: process.execPath, defaultTimeoutMs: 15000 });
+    const controller = new AbortController();
+    const waitStarted = Date.now();
+    const execPromise = bridge.exec([scriptFile], 15000, false, controller.signal);
+    const startedTimer = setInterval(() => {
+      if (fs.existsSync(startedFile)) {
+        clearInterval(startedTimer);
+        controller.abort(createAbortError('cancelled by test'));
+      }
+    }, 15);
+    t.after(() => clearInterval(startedTimer));
+
+    let captured: unknown;
+    try {
+      await execPromise;
+    } catch (err) {
+      captured = err;
+    } finally {
+      clearInterval(startedTimer);
+    }
+    const elapsed = Date.now() - waitStarted;
+    assert.ok(isAbortError(captured), `expected AbortError, got ${String(captured)}`);
+    assert.ok(fs.existsSync(startedFile), 'subprocess should have started before abort');
+    assert.ok(elapsed < 2000, `abort should terminate subprocess promptly, took ${elapsed}ms`);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(fs.existsSync(finishedFile), false, 'aborted subprocess must not run to completion');
+    const pid = Number(fs.readFileSync(startedFile, 'utf8').trim());
+    if (Number.isInteger(pid) && pid > 0) {
+      let alive = true;
+      try {
+        process.kill(pid, 0);
+      } catch {
+        alive = false;
+      }
+      assert.equal(alive, false, `aborted child PID ${pid} must not still be alive`);
+    }
+  }
+
+  // 2. Stage 0 fast-path abort prevents InspectHelper retries, prevents uiautomator fallback, and emits zero rm -f
+  {
+    const serial = 'prb-cancel-s0';
+    InspectHelper.clearDeploymentCache(serial);
+    const b = new AdbBridge();
+    const commands: string[] = [];
+    const controller = new AbortController();
+    let inspectAttempts = 0;
+    const inspectSha = 'a79147b2a7a71a95951d09f1950af429fdb7ee4041d2b31b89bded80a2886453';
+    b.executeShell = async (_s, cmd, _timeoutMs, _sensitive, signal) => {
+      commands.push(cmd);
+      if (cmd.startsWith('sha256sum /data/local/tmp/devgen-lite-inspect.dex')) {
+        return `${inspectSha}  /data/local/tmp/devgen-lite-inspect.dex`;
+      }
+      if (cmd.includes('devgen.DevGenInspect')) {
+        inspectAttempts++;
+        return new Promise<string>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(createAbortError('inspect aborted')), { once: true });
+          setTimeout(() => controller.abort(createAbortError('deadline hit')), 25);
+        });
+      }
+      return '';
+    };
+    let snapshotCalled = false;
+    await assert.rejects(
+      b.dumpUiHierarchy(serial, {
+        forceFresh: true,
+        signal: controller.signal,
+        deadlineAt: Date.now() + 1500,
+        onSnapshot: () => { snapshotCalled = true; },
+      }),
+      (err: unknown) => isAbortError(err)
+    );
+    assert.equal(inspectAttempts, 1, 'aborted InspectHelper must not retry');
+    assert.equal(commands.some((c) => c.includes('uiautomator dump')), false, 'must not fall back to uiautomator after abort');
+    assert.equal(commands.some((c) => c.startsWith('rm -f ')), false, 'must not emit rm -f when fallback never started');
+    assert.equal(snapshotCalled, false);
+  }
+
+  // 3. Stage 1 fallback abort stops Stage 2 fallback and still cleans up temp dump file with no expired signal
+  {
+    const serial = 'prb-cancel-s1';
+    InspectHelper.dumpHierarchy = async () => undefined;
+    const b = new AdbBridge();
+    const commands: Array<{ cmd: string; hasSignal: boolean; timeoutMs?: number }> = [];
+    const controller = new AbortController();
+    let stage1Aborted = false;
+    let snapshotCalled = false;
+    b.executeShell = async (_s, cmd, timeoutMs, _sensitive, signal) => {
+      commands.push({ cmd, hasSignal: Boolean(signal), timeoutMs });
+      if (cmd.includes('uiautomator dump --compressed')) {
+        return new Promise<string>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            stage1Aborted = true;
+            reject(createAbortError('stage1 aborted'));
+          }, { once: true });
+          setTimeout(() => controller.abort(createAbortError('stage1 deadline')), 25);
+        });
+      }
+      return '';
+    };
+    await assert.rejects(
+      b.dumpUiHierarchy(serial, {
+        forceFresh: true,
+        signal: controller.signal,
+        deadlineAt: Date.now() + 1500,
+        onSnapshot: () => { snapshotCalled = true; },
+      }),
+      (err: unknown) => isAbortError(err)
+    );
+    assert.equal(stage1Aborted, true, 'Stage 1 underlying operation must receive abort');
+    assert.equal(
+      commands.some((c) => c.cmd.includes('uiautomator dump ') && !c.cmd.includes('--compressed')),
+      false,
+      'Stage 2 fallback dump must not start after abort'
+    );
+    const cleanup = commands.find((c) => c.cmd === `rm -f /data/local/tmp/devgen_dump_${serial}.xml`);
+    assert.ok(cleanup, 'temp dump file cleanup must run even after abort');
+    assert.equal(cleanup.hasSignal, false, 'cleanup rm -f must not receive the expired AbortSignal');
+    assert.equal(cleanup.timeoutMs, 2000, 'cleanup rm -f must be bounded');
+    assert.equal(snapshotCalled, false);
+  }
+
+  // 4. End-to-end TouchEngine.inputText() cancels underlying AdbBridge operation, blocks Stage 2, cleans temp file & clipboard
+  {
+    const serial = 'prb-cancel-e2e';
+    const payload = 'বাংলা-cancel-test';
+    const fakeDex: CleanRoomDexArtifact = {
+      base64: Buffer.from('dex\n038\0prb-cancel-dex', 'ascii').toString('base64'),
+      expectedSha256: crypto.createHash('sha256').update(Buffer.from('dex\n038\0prb-cancel-dex', 'ascii')).digest('hex'),
+    };
+    const matchXml = `<hierarchy><node package="com.example" class="android.widget.EditText" focused="true" text="${payload}" bounds="[0,0][100,100]"/></hierarchy>`;
+    const events: string[] = [];
+    const commands: Array<{ cmd: string; hasSignal: boolean }> = [];
+    let stage1SignalAborted = false;
+    let resolveLateStage1: ((xml: string) => void) | undefined;
+    InspectHelper.dumpHierarchy = async () => undefined;
+    ClipboardHelper.validateCleanRoomArtifact = () => {};
+    ClipboardHelper.setClipboardWithStdin = async () => { events.push('set'); return true; };
+    ClipboardHelper.clearClipboardWithDetail = async () => { events.push('clear'); return { status: 'CLEARED' }; };
+
+    const b = new AdbBridge();
+    b.resolveActiveSerial = async () => serial;
+    b.invalidateHierarchyCache = () => {};
+    b.executeShell = async (_s, cmd, _timeoutMs, _sensitive, signal) => {
+      if (cmd === 'input keyevent 279') {
+        events.push('paste');
+        return '';
+      }
+      commands.push({ cmd, hasSignal: Boolean(signal) });
+      if (cmd.includes('uiautomator dump --compressed')) {
+        events.push('stage1_start');
+        return new Promise<string>((resolve) => {
+          resolveLateStage1 = resolve;
+          signal?.addEventListener('abort', () => {
+            stage1SignalAborted = true;
+            events.push('stage1_aborted');
+            // Even if late XML resolves after abort, neither cache nor TouchEngine may treat it as verified.
+            resolve(matchXml);
+          }, { once: true });
+        });
+      }
+      if (cmd === `rm -f /data/local/tmp/devgen_dump_${serial}.xml`) {
+        events.push('temp_rm');
+      }
+      return '';
+    };
+
+    const res = await new TouchEngine(b).inputText(payload, {
+      serial,
+      verifyDelivery: true,
+      dismissKeyboard: false,
+      useCleanRoomClipboard: true,
+      cleanRoomDex: fakeDex,
+    });
+    resolveLateStage1?.(matchXml);
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(stage1SignalAborted, true, 'TouchEngine deadline must abort the underlying AdbBridge operation');
+    assert.equal(res.pasteVerification, 'UNVERIFIABLE');
+    assert.equal(res.verificationSnapshot, undefined);
+    assert.equal(res.clipboardCleanup, 'CLEARED');
+    assert.equal(
+      commands.some((c) => c.cmd.includes('uiautomator dump ') && !c.cmd.includes('--compressed')),
+      false,
+      'Stage 2 fallback must not start after cancellation'
+    );
+    assert.ok(events.includes('temp_rm'), 'temp dump XML cleanup must run');
+    assert.equal(events[events.length - 1], 'clear', 'authorized clipboard cleanup must still run');
+    assert.equal(commands.find((c) => c.cmd.startsWith('rm -f '))?.hasSignal, false);
+
+    // Verify late Stage 1 XML did not poison AdbBridge's hierarchy cache
+    InspectHelper.dumpHierarchy = async () => undefined;
+    b.executeShell = async () => '<hierarchy><node text="fresh"/></hierarchy>';
+    const freshXml = await b.dumpUiHierarchy(serial, { forceFresh: false });
+    assert.match(freshXml, /fresh/, 'late aborted result must not populate hierarchy cache');
+  }
+
+  // 5. Late Stage 0 result arriving after deadlineAt cannot update cache or onSnapshot
+  {
+    const serial = 'prb-cancel-late';
+    const b = new AdbBridge();
+    let clockOffset = 0;
+    const base = realDateNow();
+    Date.now = () => base + clockOffset;
+    InspectHelper.dumpHierarchy = async () => {
+      clockOffset += 1600;
+      return '<hierarchy><node text="late-stale"/></hierarchy>';
+    };
+    let snapshotCalled = false;
+    await assert.rejects(
+      b.dumpUiHierarchy(serial, {
+        forceFresh: true,
+        deadlineAt: base + 1500,
+        onSnapshot: () => { snapshotCalled = true; },
+      }),
+      (err: unknown) => isAbortError(err)
+    );
+    Date.now = realDateNow;
+    assert.equal(snapshotCalled, false, 'late hierarchy result must not trigger onSnapshot');
+    InspectHelper.dumpHierarchy = async () => '<hierarchy><node text="clean-next"/></hierarchy>';
+    const nextXml = await b.dumpUiHierarchy(serial, { forceFresh: false });
+    assert.match(nextXml, /clean-next/, 'late hierarchy result must not poison cache');
   }
 });
 

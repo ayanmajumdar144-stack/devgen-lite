@@ -1,4 +1,4 @@
-import { AdbBridge, SHELL_V2_UNAVAILABLE_MESSAGE, dominantPackageOf } from '../device/adb-bridge.js';
+import { AdbBridge, SHELL_V2_UNAVAILABLE_MESSAGE, createAbortError, dominantPackageOf, isAbortError } from '../device/adb-bridge.js';
 import type { DeviceResolution, RefreshRateInfo } from '../types/device.js';
 import type {
   Point,
@@ -779,15 +779,38 @@ export class TouchEngine {
           remainingMs: number
         ): Promise<{ timedOut: true } | { timedOut: false; xml: string }> => {
           if (remainingMs <= 0) return { timedOut: true };
+          const controller = new AbortController();
           let timer: ReturnType<typeof setTimeout> | undefined;
-          const dumpPromise = this.bridge.dumpUiHierarchy(activeSerial, { forceFresh: true });
+          let timedOut = false;
+          const abortPromise = new Promise<{ timedOut: true }>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              controller.abort(createAbortError('Verification deadline exceeded'));
+              resolve({ timedOut: true });
+            }, remainingMs);
+          });
+          const dumpPromise = this.bridge.dumpUiHierarchy(activeSerial, {
+            forceFresh: true,
+            signal: controller.signal,
+            deadlineAt: verifyDeadlineAt,
+          });
           try {
-            return await Promise.race([
+            const result = await Promise.race([
               dumpPromise.then((xml) => ({ timedOut: false as const, xml })),
-              new Promise<{ timedOut: true }>((resolve) => {
-                timer = setTimeout(() => resolve({ timedOut: true }), remainingMs);
-              }),
+              abortPromise,
             ]);
+            if (timedOut || controller.signal.aborted || Date.now() >= verifyDeadlineAt) {
+              if (!controller.signal.aborted) {
+                controller.abort(createAbortError('Verification deadline exceeded'));
+              }
+              return { timedOut: true };
+            }
+            return result;
+          } catch (err) {
+            if (timedOut || controller.signal.aborted || isAbortError(err) || Date.now() >= verifyDeadlineAt) {
+              return { timedOut: true };
+            }
+            throw err;
           } finally {
             if (timer !== undefined) clearTimeout(timer);
           }
@@ -801,7 +824,7 @@ export class TouchEngine {
               break;
             }
             const dumpResult = await dumpWithDeadline(remainingBeforeRead);
-            if (dumpResult.timedOut || Date.now() > verifyDeadlineAt) {
+            if (dumpResult.timedOut || Date.now() >= verifyDeadlineAt) {
               pasteVerification = 'UNVERIFIABLE';
               verificationNote = ' [Input observation: UNVERIFIABLE — verification deadline exceeded; field contents and input delivery are unconfirmed]';
               break;
