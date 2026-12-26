@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { handleTouchTool } from './handlers/touch-handlers.js';
 import { OPERATIONAL_GUIDANCE } from '../types/operational-contract.js';
 import { handleVisionTool } from './handlers/vision-handlers.js';
@@ -29,6 +30,17 @@ import { SubconsciousAnomalyRadar } from '../device/crash-radar.js';
 import { MotionPhysicsEngine } from '../vision/motion-physics-engine.js';
 import { FrictionLogger } from './friction-logger.js';
 import type { ScreenContext, HierarchySnapshot } from '../types/device.js';
+
+function readPackageVersion(): string {
+  const manifestUrl = new URL('../../package.json', import.meta.url);
+  const parsed = JSON.parse(readFileSync(manifestUrl, 'utf8')) as { version?: unknown };
+  if (typeof parsed.version !== 'string' || parsed.version.trim().length === 0) {
+    throw new Error(`Invalid package version in ${manifestUrl.pathname}`);
+  }
+  return parsed.version.trim();
+}
+
+export const MCP_SERVER_VERSION = readPackageVersion();
 
 const INTRINSICALLY_LONG_RUNNING_TOOLS = new Set([
   'devgen_lite_wait_for_change',
@@ -169,7 +181,7 @@ export class DevGenLiteMcpServer implements ServerContext {
     this.server = new Server(
       {
         name: 'devgen-lite-mcp-server',
-        version: '1.0.0',
+        version: MCP_SERVER_VERSION,
       },
       {
         capabilities: {
