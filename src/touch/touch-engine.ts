@@ -642,7 +642,16 @@ export class TouchEngine {
     const dismissKeyboard = options.dismissKeyboard === true;
 
     const { lines, normalizedText, requiresClipboardPaste } = prepareAdbTextInput(text);
-    const useCleanRoom = requiresClipboardPaste && options.useCleanRoomClipboard === true;
+    const cleanRoomTargetActive = ClipboardHelper.isCleanRoomTargetActive();
+    const cleanRoomRequested = options.useCleanRoomClipboard === true;
+    const useCleanRoom =
+      requiresClipboardPaste && cleanRoomTargetActive && options.useCleanRoomClipboard !== false;
+    if (requiresClipboardPaste && cleanRoomRequested && !cleanRoomTargetActive) {
+      throw new ClipboardHelperError(
+        'CLEAN_ROOM_TARGET_INACTIVE',
+        'Clean-room clipboard target is not active.'
+      );
+    }
     const cleanRoomSnapshot: CleanRoomDexArtifact | undefined =
       useCleanRoom && options.cleanRoomDex
         ? {

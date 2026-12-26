@@ -2844,7 +2844,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         useCleanRoomClipboard: true,
         cleanRoomDex: dexV1,
       }),
-      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'CLEAN_ROOM_DEX_UNAVAILABLE'
+      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'CLEAN_ROOM_TARGET_INACTIVE'
     );
     await assert.rejects(
       engine.inputText(`বাংলা ${SENTINEL}`, {
@@ -2852,7 +2852,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         dismissKeyboard: false,
         useCleanRoomClipboard: true,
       }),
-      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'CLEAN_ROOM_DEX_UNAVAILABLE'
+      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'CLEAN_ROOM_TARGET_INACTIVE'
     );
     assert.equal(resolveCalls, 0);
     assert.equal(invalidateCalls, 0);
@@ -2880,7 +2880,120 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
     assert.ok(asciiCommands.some((c) => c.startsWith("input text 'hello'")));
   }
 
-  // 5. Validation checks reject untrusted, legacy, oversized, malformed/non-canonical Base64, bad magic (0 ADB calls)
+    // The active target is the authority: MCP callers need no per-call opt-in.
+  const originalTargetCheck = ClipboardHelper.isCleanRoomTargetActive;
+  t.after(() => {
+    ClipboardHelper.isCleanRoomTargetActive = originalTargetCheck;
+  });
+  // Legacy selector + no per-call flag must retain the legacy clipboard path.
+  ClipboardHelper.isCleanRoomTargetActive = () => false;
+  {
+    const originalLegacySet = ClipboardHelper.setClipboard;
+    const originalStdinSet = ClipboardHelper.setClipboardWithStdin;
+    let legacySetCalls = 0;
+    let stdinSetCalls = 0;
+    const commands: string[] = [];
+    ClipboardHelper.setClipboard = async () => { legacySetCalls++; return true; };
+    ClipboardHelper.setClipboardWithStdin = async () => { stdinSetCalls++; return true; };
+    const bridge = {
+      resolveActiveSerial: async () => 'legacy-route-serial',
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_serial: string, command: string) => {
+        commands.push(command);
+        return '';
+      },
+    } as unknown as AdbBridge;
+    try {
+      const result = await new TouchEngine(bridge).inputText('বাংলা legacy-default', {
+        verifyDelivery: false,
+        dismissKeyboard: false,
+        clearClipboardAfterPaste: false,
+      });
+      assert.equal(result.success, true);
+      assert.equal(legacySetCalls, 1);
+      assert.equal(stdinSetCalls, 0);
+      assert.ok(commands.includes('input keyevent 279'));
+    } finally {
+      ClipboardHelper.setClipboard = originalLegacySet;
+      ClipboardHelper.setClipboardWithStdin = originalStdinSet;
+    }
+  }
+
+  // An explicit false remains a caller opt-out even when the production selector is active.
+  ClipboardHelper.isCleanRoomTargetActive = () => true;
+  {
+    const originalLegacySet = ClipboardHelper.setClipboard;
+    const originalStdinSet = ClipboardHelper.setClipboardWithStdin;
+    let legacySetCalls = 0;
+    let stdinSetCalls = 0;
+    ClipboardHelper.setClipboard = async () => { legacySetCalls++; return true; };
+    ClipboardHelper.setClipboardWithStdin = async () => { stdinSetCalls++; return true; };
+    const bridge = {
+      resolveActiveSerial: async () => 'legacy-optout-serial',
+      invalidateHierarchyCache: () => {},
+      executeShell: async () => '',
+    } as unknown as AdbBridge;
+    try {
+      const result = await new TouchEngine(bridge).inputText('বাংলা explicit-optout', {
+        verifyDelivery: false,
+        dismissKeyboard: false,
+        useCleanRoomClipboard: false,
+        clearClipboardAfterPaste: false,
+      });
+      assert.equal(result.success, true);
+      assert.equal(legacySetCalls, 1);
+      assert.equal(stdinSetCalls, 0);
+    } finally {
+      ClipboardHelper.setClipboard = originalLegacySet;
+      ClipboardHelper.setClipboardWithStdin = originalStdinSet;
+    }
+  }
+
+  ClipboardHelper.isCleanRoomTargetActive = () => true;
+  {
+    const originalValidate = ClipboardHelper.validateCleanRoomArtifact;
+    const originalSet = ClipboardHelper.setClipboardWithStdin;
+    const originalClear = ClipboardHelper.clearClipboardWithDetail;
+    const commands: string[] = [];
+    let setCalls = 0;
+    ClipboardHelper.validateCleanRoomArtifact = () => {};
+    ClipboardHelper.setClipboardWithStdin = async (_bridge, payload, _serial, nonce, artifact) => {
+      setCalls++;
+      assert.equal(payload, 'বাংলা auto-route');
+      assert.equal(ClipboardHelper.isValidNonce(nonce), true);
+      assert.equal(artifact, undefined);
+      return true;
+    };
+    ClipboardHelper.clearClipboardWithDetail = async () => ({ status: 'CLEARED' });
+    const bridge = {
+      resolveActiveSerial: async () => 'routing-serial',
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_serial: string, command: string) => {
+        commands.push(command);
+        return '';
+      },
+      dumpUiHierarchy: async () => {
+        throw new Error('verification must be disabled in this routing test');
+      },
+    } as unknown as AdbBridge;
+    try {
+      const result = await new TouchEngine(bridge).inputText('বাংলা auto-route', {
+        verifyDelivery: false,
+        dismissKeyboard: false,
+        clearClipboardAfterPaste: false,
+      });
+      assert.equal(result.success, true);
+      assert.equal(setCalls, 1);
+      assert.ok(commands.includes('input keyevent 279'));
+      assert.equal(commands.some((command) => command.startsWith('input text ')), false);
+    } finally {
+      ClipboardHelper.validateCleanRoomArtifact = originalValidate;
+      ClipboardHelper.setClipboardWithStdin = originalSet;
+      ClipboardHelper.clearClipboardWithDetail = originalClear;
+    }
+  }
+
+// 5. Validation checks reject untrusted, legacy, oversized, malformed/non-canonical Base64, bad magic (0 ADB calls)
   {
     const legacySource = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'touch', 'clipboard-helper.ts'), 'utf8');
     const legacyMatch = /const DEVGEN_LITE_CLIP_DEX_BASE64 =\s*\r?\n\s*'([^']+)'/.exec(legacySource);
@@ -3554,6 +3667,9 @@ test('Phase 5B: ADB shell_v2 capability gate, shell -T args, binary stdin/EOF, s
 });
 
 test('PR-B: verification-first cleanup order, 1x 250ms retry, strict normalization, UNCONFIRMED/UNSUPPORTED clear, and TextInputError MCP card', async (t) => {
+  const originalTargetCheck = ClipboardHelper.isCleanRoomTargetActive;
+  ClipboardHelper.isCleanRoomTargetActive = () => true;
+  t.after(() => { ClipboardHelper.isCleanRoomTargetActive = originalTargetCheck; });
   const sentinel = 'PRB_SECRET_SENTINEL_7a1e';
   const serial = 'prb-serial';
   const fakeDex: CleanRoomDexArtifact = {
@@ -3759,6 +3875,9 @@ test('PR-B: verification-first cleanup order, 1x 250ms retry, strict normalizati
 });
 
 test('PR-B deadline: 1500ms total verification wall-clock cap, retry gating, late-read rejection, and cleanup', async (t) => {
+  const originalTargetCheck = ClipboardHelper.isCleanRoomTargetActive;
+  ClipboardHelper.isCleanRoomTargetActive = () => true;
+  t.after(() => { ClipboardHelper.isCleanRoomTargetActive = originalTargetCheck; });
   const serial = 'prb-deadline-serial';
   const payload = 'বাংলা-deadline-test';
   const fakeDex: CleanRoomDexArtifact = {
@@ -3993,6 +4112,9 @@ test('PR-B deadline: 1500ms total verification wall-clock cap, retry gating, lat
 });
 
 test('PR-B cancellation: AbortSignal cancels underlying ADB process, blocks fallback dumps, cleans temp files, and rejects late results', async (t) => {
+  const originalTargetCheck = ClipboardHelper.isCleanRoomTargetActive;
+  ClipboardHelper.isCleanRoomTargetActive = () => true;
+  t.after(() => { ClipboardHelper.isCleanRoomTargetActive = originalTargetCheck; });
   const origDump = InspectHelper.dumpHierarchy;
   const origValidate = ClipboardHelper.validateCleanRoomArtifact;
   const origSet = ClipboardHelper.setClipboardWithStdin;
