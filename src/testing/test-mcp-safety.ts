@@ -5305,7 +5305,8 @@ test('Gate 5 S4: verificationSnapshot redacts unfocused mirrored TextView text w
   const snapXml = legacyRes.verificationSnapshot?.xml ?? '';
   assert.equal(snapXml.includes('Account Header'), true, 'unrelated header must remain visible');
   assert.equal(snapXml.includes('Submit'), true, 'unrelated button must remain visible');
-  assert.equal(snapXml.includes(`Prefix ${payload} Suffix`), true, 'non-exact substring must not be broadly redacted');
+  assert.equal(snapXml.includes('Prefix [REDACTED] Suffix'), true, 'embedded payload (>= 8 chars) must be redacted while preserving prefix/suffix');
+  assert.equal(snapXml.includes(payload), false, 'embedded payload must not leak inside verificationSnapshot');
   assert.equal(/class="android\.widget\.EditText"[^>]*text="\[REDACTED\]"/.test(snapXml), true);
   assert.equal(/text="\[REDACTED\]" bounds="\[0,160\]\[400,220\]"/.test(snapXml), true, 'unfocused TextView mirror text must be redacted');
   assert.equal(/content-desc="\[REDACTED\]" bounds="\[0,230\]\[400,290\]"/.test(snapXml), true, 'unfocused TextView mirror content-desc must be redacted');
@@ -5502,4 +5503,117 @@ test('Gate 5 S4: isolated clean-room TouchEngine applies equivalent mirror TextV
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test('Gate 5.1 follow-up: targeted embedded-substring redaction covers >= 8 char wrappers without over-redacting short or unrelated text', async () => {
+  const payload = 'Syn51-\u09AC\u09BE\u0982\u09B2\u09BE-9a8b7c'; // 18 code points >= 8
+  const prefix = 'Title:'; // 6 chars
+  const suffix = ' — draft preview (characters counted!)'; // 38 chars
+  const wrapperText = `${prefix}${payload}${suffix}`;
+  const legacySha = '9e2edecee32ec680b32fc437db083f04a2d450c689eed0d9d629e141b898fe40';
+  const wrappedXml =
+    '<hierarchy>' +
+    '<node package="com.example.app" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]">' +
+    '<node package="com.example.app" class="android.widget.TextView" focused="false" text="Account Header" bounds="[0,0][400,60]"/>' +
+    `<node package="com.example.app" class="android.widget.EditText" focused="true" text="${payload}" bounds="[0,70][400,150]"/>` +
+    `<node package="com.example.app" class="android.widget.TextView" focused="false" text="${wrapperText}" bounds="[0,160][900,220]"/>` +
+    `<node package="com.example.app" class="android.widget.TextView" focused="false" text="" content-desc="Desc:${payload};tail" bounds="[0,230][900,290]"/>` +
+    '<node package="com.example.app" class="android.widget.Button" focused="false" text="Submit" bounds="[0,370][200,440]"/>' +
+    '</node>' +
+    '</hierarchy>';
+
+  const bridge = {
+    resolveActiveSerial: async () => 's51-serial',
+    invalidateHierarchyCache: () => {},
+    dumpUiHierarchy: async () => wrappedXml,
+    executeShell: async (_s: string, cmd: string) => {
+      if (cmd.startsWith('sha256sum ')) return `${legacySha}  ${cmd.split(/\s+/)[1]}\n`;
+      if (cmd.includes('devgen.DevGenClip')) return 'DEVGEN_CLIP_OK\n';
+      return '';
+    },
+  } as unknown as AdbBridge;
+
+  // 1. Live TouchEngine verificationSnapshot redacts embedded wrapper text & content-desc without leaking payload
+  const directRes = await new TouchEngine(bridge).inputText(payload, {
+    dismissKeyboard: false,
+    packageName: 'com.example.app',
+  });
+  const snapXml = directRes.verificationSnapshot?.xml ?? '';
+  assert.equal(directRes.verificationSnapshot?.redacted, true);
+  assert.equal(JSON.stringify(directRes).includes(payload), false, 'serialized snapshot must contain zero occurrences of embedded payload');
+  assert.equal(JSON.stringify(directRes).includes(payload.normalize('NFD')), false, 'serialized snapshot must contain zero NFD occurrences');
+  assert.equal(snapXml.includes(`${prefix}[REDACTED]${suffix}`), true, 'prefix and suffix must be preserved around [REDACTED]');
+  assert.equal(snapXml.includes('content-desc="Desc:[REDACTED];tail"'), true, 'embedded content-desc payload must be redacted');
+  assert.equal(snapXml.includes('Account Header'), true);
+  assert.equal(snapXml.includes('Submit'), true);
+
+  // 2. Settle-comparison consistency on embedded wrapper screen: zero spurious transition, 1 confirming read
+  const settleBridge = new AdbBridge();
+  let reads = 0;
+  settleBridge.dumpUiHierarchy = async () => {
+    reads++;
+    return wrappedXml;
+  };
+  const settled = await settleBridge.waitForScreenSettled(
+    's51-serial',
+    wrappedXml,
+    500,
+    directRes.verificationSnapshot,
+    [payload]
+  );
+  assert.equal(settled.settled, true);
+  assert.equal(settled.transitionOccurred, false);
+  assert.equal(settled.settleEvidence, 'BASELINE_MATCHED_IMMEDIATELY');
+  assert.equal(reads, 1);
+
+  // 3. XML entities inside both prefix/suffix and embedded payload preserve valid escaped XML
+  const entityPayload = 'a & b < \u09AC\nend'; // >= 8 chars
+  const entityXml =
+    '<hierarchy>' +
+    '<node package="com.example.app" class="android.widget.TextView" focused="false" ' +
+    'text="Pre &amp; &quot;q&quot; | a &amp; b &lt; &#2476;&#10;end | Post &gt; a &amp; b &lt; &#x9AC;&#10;end" ' +
+    'bounds="[0,0][400,60]"/>' +
+    '</hierarchy>';
+  const entityOut = UiNodeFinder.redactInputFieldText(entityXml, '[REDACTED]', [entityPayload]);
+  assert.equal(
+    entityOut.includes('text="Pre &amp; &quot;q&quot; | [REDACTED] | Post &gt; [REDACTED]"'),
+    true,
+    'both escaped occurrences must be redacted while re-escaping surrounding XML chars safely'
+  );
+
+  // 4. Bengali NFC/NFD normalization for embedded substring
+  const nfcTarget = 'ab-\u09A1\u09BC-xyz'; // 8 code points after NFC (a,b,-,ড়,-,x,y,z)
+  const nfdEmbedded = `Lead ${nfcTarget.normalize('NFD')} Trail`;
+  const unicodeXml =
+    '<hierarchy>' +
+    `<node package="com.example.app" class="android.widget.TextView" focused="false" text="${nfdEmbedded}" bounds="[0,0][200,50]"/>` +
+    '</hierarchy>';
+  const unicodeOut = UiNodeFinder.redactInputFieldText(unicodeXml, '[REDACTED]', [nfcTarget.normalize('NFC')]);
+  assert.equal(unicodeOut.includes('text="Lead [REDACTED] Trail"'), true);
+  assert.equal(unicodeOut.includes(nfcTarget.normalize('NFD')), false);
+
+  // 5. Short values (< 8 code points) remain exact-match only; exact 8 code points triggers embedded redaction
+  const shortVal = 'ok-1234'; // 7 chars < 8
+  const shortXml =
+    '<hierarchy>' +
+    `<node package="com.example.app" class="android.widget.TextView" focused="false" text="${shortVal}" bounds="[0,0][100,40]"/>` +
+    `<node package="com.example.app" class="android.widget.TextView" focused="false" text="Status: ${shortVal} done" bounds="[0,40][200,80]"/>` +
+    '</hierarchy>';
+  const shortOut = UiNodeFinder.redactInputFieldText(shortXml, '[REDACTED]', [shortVal]);
+  assert.equal(shortOut.includes('text="[REDACTED]" bounds="[0,0][100,40]"'), true, 'exact short match remains redacted');
+  assert.equal(shortOut.includes(`text="Status: ${shortVal} done"`), true, 'embedded short value (< 8 chars) must NOT be redacted');
+
+  const boundaryVal = '12345678'; // 8 chars === MIN_EMBEDDED_REDACT_LENGTH
+  const boundaryXml =
+    '<hierarchy>' +
+    `<node package="com.example.app" class="android.widget.TextView" focused="false" text="Code: ${boundaryVal}!" bounds="[0,0][200,40]"/>` +
+    '</hierarchy>';
+  const boundaryOut = UiNodeFinder.redactInputFieldText(boundaryXml, '[REDACTED]', [boundaryVal]);
+  assert.equal(boundaryOut.includes('text="Code: [REDACTED]!"'), true, '8-char boundary value must redact embedded substring');
+
+  // 6. Unrelated labels stay byte-for-byte untouched and production invariants remain locked
+  const unrelatedXml =
+    '<hierarchy><node package="com.example.app" class="android.widget.TextView" focused="false" text="Keep &amp; Preserve" bounds="[0,0][200,40]"/></hierarchy>';
+  assert.equal(UiNodeFinder.redactInputFieldText(unrelatedXml, '[REDACTED]', [payload]), unrelatedXml);
+  assert.equal(ClipboardHelper.isCleanRoomTargetActive(), false);
 });

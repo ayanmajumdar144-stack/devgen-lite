@@ -575,9 +575,12 @@ export class UiNodeFinder {
    * password, or distinct content-desc strings.
    *
    * When `redactValues` is provided, also masks `text` and `content-desc` attributes on any node
-   * whose XML-decoded, NFC-normalized value exactly equals a non-empty, non-whitespace-only entry
-   * (protecting against unfocused TextView nodes mirroring injected input). Unrelated labels,
-   * headers, and buttons are preserved.
+   * whose XML-decoded, NFC-normalized value:
+   * - exactly equals a non-empty, non-whitespace-only entry, OR
+   * - contains an entry whose NFC code-point length is at least 8 characters (embedded-substring
+   *   redaction for unfocused TextView wrappers mirroring injected input), preserving surrounding
+   *   XML-escaped prefix/suffix content.
+   * Unrelated labels, headers, and buttons are preserved.
    */
   static redactInputFieldText(
     xml: string,
@@ -585,20 +588,58 @@ export class UiNodeFinder {
     redactValues?: readonly string[]
   ): string {
     if (!xml) return xml;
+    const MIN_EMBEDDED_REDACT_LENGTH = 8;
+    const escapeXmlAttr = (value: string, quote: string): string => {
+      const escaped = value
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/\r/g, '&#13;')
+        .replace(/\n/g, '&#10;');
+      return quote === "'" ? escaped.replace(/'/g, '&apos;') : escaped.replace(/"/g, '&quot;');
+    };
     const normalizedTargets = new Set<string>();
+    const substringSet = new Set<string>();
     if (redactValues) {
       for (const raw of redactValues) {
         if (typeof raw !== 'string') continue;
         const canonical = raw.replace(/\u00A0/g, ' ').normalize('NFC');
         if (canonical.trim().length === 0) continue;
         normalizedTargets.add(canonical);
+        if (Array.from(canonical).length >= MIN_EMBEDDED_REDACT_LENGTH) {
+          substringSet.add(canonical);
+        }
       }
     }
+    const substringTargets = Array.from(substringSet).sort((a, b) => b.length - a.length);
     const matchesExactTarget = (rawAttrValue: string): boolean => {
       if (normalizedTargets.size === 0 || rawAttrValue.length === 0) return false;
       const decoded = decodeXmlEntities(rawAttrValue).normalize('NFC');
       if (decoded.trim().length === 0) return false;
       return normalizedTargets.has(decoded);
+    };
+    const redactEmbedded = (rawAttrValue: string, quote: string): string | undefined => {
+      if (substringTargets.length === 0 || rawAttrValue.length === 0) return undefined;
+      const decoded = decodeXmlEntities(rawAttrValue).normalize('NFC');
+      if (decoded.trim().length === 0) return undefined;
+      let changed = false;
+      const parts: Array<{ text: string; isRedacted: boolean }> = [{ text: decoded, isRedacted: false }];
+      for (const target of substringTargets) {
+        for (let i = parts.length - 1; i >= 0; i--) {
+          const part = parts[i];
+          if (part.isRedacted || !part.text.includes(target)) continue;
+          changed = true;
+          const pieces = part.text.split(target);
+          const expanded: Array<{ text: string; isRedacted: boolean }> = [];
+          for (let j = 0; j < pieces.length; j++) {
+            if (pieces[j].length > 0) expanded.push({ text: pieces[j], isRedacted: false });
+            if (j < pieces.length - 1) expanded.push({ text: replacement, isRedacted: true });
+          }
+          parts.splice(i, 1, ...expanded);
+        }
+      }
+      if (!changed) return undefined;
+      return parts.map((p) => (p.isRedacted ? p.text : escapeXmlAttr(p.text, quote))).join('');
     };
     const readAttr = (attrs: string, name: string): { quote: string; value: string } | undefined => {
       const m = new RegExp(`(?:^|\\s)${name}=("([^"]*)"|'([^']*)')`).exec(attrs);
@@ -621,21 +662,33 @@ export class UiNodeFinder {
       const isSensitiveNode = isPassword || TEXT_INPUT_CLASS_REGEX.test(cls) || isModernFocusedText(attrs);
       const textAttr = readAttr(attrs, 'text');
       const descAttr = readAttr(attrs, 'content-desc');
-      const redactText = Boolean(textAttr && textAttr.value && (isSensitiveNode || matchesExactTarget(textAttr.value)));
-      const redactDesc = Boolean(descAttr && descAttr.value && (isSensitiveNode || matchesExactTarget(descAttr.value)));
-      if (!redactText && !redactDesc) return full;
+
+      const nextTextValue =
+        textAttr && textAttr.value
+          ? isSensitiveNode || matchesExactTarget(textAttr.value)
+            ? replacement
+            : redactEmbedded(textAttr.value, textAttr.quote)
+          : undefined;
+      const nextDescValue =
+        descAttr && descAttr.value
+          ? isSensitiveNode || matchesExactTarget(descAttr.value)
+            ? replacement
+            : redactEmbedded(descAttr.value, descAttr.quote)
+          : undefined;
+
+      if (nextTextValue === undefined && nextDescValue === undefined) return full;
 
       let updated = attrs;
-      if (redactText && textAttr) {
+      if (nextTextValue !== undefined && textAttr) {
         updated = updated.replace(
           /(^|\s)text=("[^"]*"|'[^']*')/,
-          (_m, prefix: string) => `${prefix}text=${textAttr.quote}${replacement}${textAttr.quote}`
+          (_m, prefix: string) => `${prefix}text=${textAttr.quote}${nextTextValue}${textAttr.quote}`
         );
       }
-      if (redactDesc && descAttr) {
+      if (nextDescValue !== undefined && descAttr) {
         updated = updated.replace(
           /(^|\s)content-desc=("[^"]*"|'[^']*')/,
-          (_m, prefix: string) => `${prefix}content-desc=${descAttr.quote}${replacement}${descAttr.quote}`
+          (_m, prefix: string) => `${prefix}content-desc=${descAttr.quote}${nextDescValue}${descAttr.quote}`
         );
       }
       return `<node${updated}${close}`;
