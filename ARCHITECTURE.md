@@ -75,7 +75,7 @@ White-box/black-box visibility is independent of reference/target role and grant
 - **ADB transport:** `AdbBridge` spawns `adb` (or `ADB_PATH`) via `child_process.execFile`/`spawn` without passing raw tool arguments through an unescaped local shell. Package names and `package/activity` components are strictly validated (`assertSafePackageName`, `assertSafeComponentName`) before interpolation into remote `adb shell` strings.
 - **Text input routing:** Pure ASCII text uses POSIX single-quoted `adb shell input text` with spaces encoded as `%s` (`escapeLineForAdb`). Non-ASCII input (code units > 127) routes to `ClipboardHelper` (`DevGenClip`).
 - **On-device DEX helpers:** All three helpers are single-class `devgen.*` DEX payloads deployed once per device to `/data/local/tmp/` via `DexDeployer`:
-  - `devgen.DevGenClip` (`src/touch/clipboard-helper.ts`, 2,948 B) — `IClipboard.setPrimaryClip` via `ServiceManager`.
+  - `devgen.DevGenClip` — **active promoted clean-room `DEX 038` (`8,556 B`, `src/touch/clean-room-clip-dex.ts`)** using `IClipboard.setPrimaryClip` / `clearPrimaryClip` via `ServiceManager` over `adb shell -T` (`shell_v2`). The legacy embedded `DEX 035` (`2,948 B`, `src/touch/clipboard-helper.ts`) is retained solely for rollback and explicit internal programmatic opt-out (`useCleanRoomClipboard: false`, unreachable via MCP).
   - `devgen.DevGenInspect` (`src/touch/inspect-helper.ts`, 5,832 B) — in-memory `UiAutomation` / `AccessibilityNodeInfo` XML streaming (uses `VMRuntime.setHiddenApiExemptions`).
   - `devgen.DevGenPinch` (`src/touch/pinch-helper.ts`, 4,268 B) — synchronized dual-pointer `MotionEvent` injection via `IInputManager`.
 - **Deployment safety:** `DexDeployer` serializes concurrent deploys per device serial, writes helpers with `chmod 444` read-only permissions, and verifies deployed bytes via `sha256sum` (exact digest + remote path). Legacy helpers fall back to strict single-integer `wc -c` byte-size verification only when `sha256sum` is unavailable (emitting a stderr warning). Clean-room `DevGenClip` deployments set `requireSha256: true` (requiring exactly one non-empty `sha256sum` line, disabling `wc -c` fallback, and aborting before upload/`app_process` if `sha256sum` is unavailable), use immutable SHA-256-derived remote paths (`/data/local/tmp/devgen-lite-clip-cleanroom-<64-hex>.dex`, 95-char basename / 111-char path), reject the legacy embedded digest, and pin strictly to `a421045dd0a8ab2e13f11eb6c31c4bff066e2add5d49b4b25594acbbd41cd231` in the module-private `TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST`.
@@ -138,9 +138,9 @@ Live-device behavior, timing/fidelity, security, package installation, and clien
     - `src/touch/pinch-helper.ts`
   - `SNAPSHOT-META.json` (source commit SHA, Node.js version, creation timestamp, `activeTarget`, `allowlistEmpty`)
   - `SHA256SUMS` covering every file in the archive (with the digest of the archive and `SHA256SUMS` itself recorded out of band)
-- **Pinned embedded DEX anchors for offline verification:**
-  - `DevGenClip` (`legacyEmbedded`, active): `DEX 035`, `2,948 B`, `sha256=9e2edecee32ec680b32fc437db083f04a2d450c689eed0d9d629e141b898fe40`
-  - `DevGenClip` (`cleanRoom`, inactive): `DEX 038`, `8,556 B`, `sha256=a421045dd0a8ab2e13f11eb6c31c4bff066e2add5d49b4b25594acbbd41cd231`
+- **Pinned embedded DEX anchors for pre-promotion offline rollback snapshot verification (`a042ce35`):**
+  - `DevGenClip` (`legacyEmbedded`, active in pre-promotion snapshot): `DEX 035`, `2,948 B`, `sha256=9e2edecee32ec680b32fc437db083f04a2d450c689eed0d9d629e141b898fe40`
+  - `DevGenClip` (`cleanRoom`, inactive in pre-promotion snapshot): `DEX 038`, `8,556 B`, `sha256=a421045dd0a8ab2e13f11eb6c31c4bff066e2add5d49b4b25594acbbd41cd231`
   - `DevGenInspect` (`legacyEmbedded`): `DEX 035`, `5,832 B`, `sha256=a79147b2a7a71a95951d09f1950af429fdb7ee4041d2b31b89bded80a2886453`
   - `DevGenPinch` (`legacyEmbedded`): `DEX 035`, `4,268 B`, `sha256=ecef011d7a31be8c27326b043163b0ab1707eb93cea9b5e34c3710a8f9650a3a`
 - **Offline verification & restore procedure (no network, no rebuild, no dev toolchain required):**
