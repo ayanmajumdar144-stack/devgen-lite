@@ -22,7 +22,7 @@ import { DevGenLiteMcpServer } from '../mcp/server.js';
 import { assertTestRequestAllowed, OBSERVATION_TOOLS } from './mcp-test-policy.js';
 import { INTERACTION_SMOKE_REQUESTS, OBSERVATION_SMOKE_REQUESTS } from './mcp-smoke-plan.js';
 import { FrictionLogger } from '../mcp/friction-logger.js';
-import { TouchEngine } from '../touch/touch-engine.js';
+import { TouchEngine, TextInputError } from '../touch/touch-engine.js';
 import {
   ClipboardHelper,
   ClipboardHelperError,
@@ -590,9 +590,9 @@ for (const count of [0, 1, 201]) {
 for (const scenario of [
   { name: 'exact', payload: 'hello', actual: 'hello', status: 'EXACT_MATCH' },
   { name: 'whitespace', payload: ' hello ', actual: 'hello', status: 'NORMALIZED_MATCH' },
-  { name: 'substring', payload: 'hello', actual: 'prefix hello suffix', status: 'SUBSTRING_MATCH' },
+  { name: 'substring', payload: 'hello', actual: 'prefix hello suffix', status: 'REJECT' },
   { name: 'case', payload: 'hello', actual: 'HELLO', status: 'NORMALIZED_MATCH' },
-  { name: 'punctuation', payload: '123-456', actual: '123456', status: 'NORMALIZED_MATCH' },
+  { name: 'punctuation', payload: '123-456', actual: '123456', status: 'REJECT' },
   { name: 'masked', payload: 'secret', actual: '', status: 'MASKED_UNVERIFIABLE' },
   { name: 'read-failure', payload: 'hello', actual: '', status: 'UNVERIFIABLE' },
   { name: 'empty', payload: '', actual: '', status: 'EXACT_MATCH' },
@@ -613,7 +613,10 @@ for (const scenario of [
     } as unknown as AdbBridge;
     const invoke = () => new TouchEngine(bridge).inputText(scenario.payload, { packageName: 'com.example.input' });
     if (scenario.status === 'REJECT') {
-      await assert.rejects(invoke, /Input verification failed/);
+      await assert.rejects(
+        invoke,
+        (err: unknown) => err instanceof TextInputError && err.pasteVerification === 'MISMATCHED' && /Input verification failed/.test(err.message)
+      );
     } else {
       const result = await invoke();
       assert.match(result.details, new RegExp(`Input observation: ${scenario.status} —`));
@@ -2707,6 +2710,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
   const clipboardSourcePath = path.join(srcRoot, 'touch', 'clipboard-helper.ts');
   const adbBridgeUrl = pathToFileURL(path.join(srcRoot, 'device', 'adb-bridge.ts')).href;
   const dexDeployerUrl = pathToFileURL(path.join(srcRoot, 'touch', 'dex-deployer.ts')).href;
+  const cleanRoomDexUrl = pathToFileURL(path.join(srcRoot, 'touch', 'clean-room-clip-dex.ts')).href;
   const ALLOWLIST_DECL = 'const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([]);';
   type ClipboardModule = typeof import('../touch/clipboard-helper.js');
 
@@ -2715,11 +2719,13 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
     assert.equal(raw.split(ALLOWLIST_DECL).length - 1, 1, 'expected exactly one TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST declaration');
     assert.equal(raw.split("'../device/adb-bridge.js'").length - 1, 1, 'expected exactly one adb-bridge import');
     assert.equal(raw.split("'./dex-deployer.js'").length - 1, 1, 'expected exactly one dex-deployer import');
+    assert.equal(raw.split("'./clean-room-clip-dex.js'").length - 1, 1, 'expected exactly one clean-room-clip-dex import');
 
     const patched = raw
       .replace(ALLOWLIST_DECL, `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze(${JSON.stringify(trustedDigests)});`)
       .replace("'../device/adb-bridge.js'", JSON.stringify(adbBridgeUrl))
-      .replace("'./dex-deployer.js'", JSON.stringify(dexDeployerUrl));
+      .replace("'./dex-deployer.js'", JSON.stringify(dexDeployerUrl))
+      .replace("'./clean-room-clip-dex.js'", JSON.stringify(cleanRoomDexUrl));
 
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-clip-test-'));
     t.after(() => {
@@ -2930,6 +2936,10 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         return '';
       },
       executeShellWithStdinResult: async (_s: string, cmd: string, stdinData: Buffer | string) => {
+        if (cmd.includes(`CLASSPATH=${pathV1} app_process /data/local/tmp devgen.DevGenClip clear `)) {
+          seenShellCmds.push(cmd);
+          return { stdout: 'DEVGEN_CLIP_CLEAR_SKIPPED_CHANGED', stderr: '', exitCode: 0 };
+        }
         seenStdinCmds.push(cmd);
         lastStdin = typeof stdinData === 'string' ? stdinData : stdinData.toString('utf8');
         return { stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 };
@@ -3199,9 +3209,9 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
     } as unknown as AdbBridge;
     const origValidate = ClipboardHelper.validateCleanRoomArtifact;
     const origSetStdin = ClipboardHelper.setClipboardWithStdin;
-    const origClear = ClipboardHelper.clearClipboard;
+    const origClearDetail = ClipboardHelper.clearClipboardWithDetail;
     const passedArtifacts: Array<CleanRoomDexArtifact | undefined> = [];
-    let clearResult: 'CLEARED' | 'SKIPPED_CHANGED' | 'FAILED' = 'SKIPPED_CHANGED';
+    let clearResult: 'CLEARED' | 'SKIPPED_CHANGED' | 'UNSUPPORTED' | 'UNCONFIRMED' | 'FAILED' = 'SKIPPED_CHANGED';
     let pasteShouldFail = false;
 
     const engineBridge = {
@@ -3219,9 +3229,9 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
       passedArtifacts.push(art);
       return true;
     };
-    ClipboardHelper.clearClipboard = async (_b, _s, _n, art) => {
+    ClipboardHelper.clearClipboardWithDetail = async (_b, _s, _n, art) => {
       passedArtifacts.push(art);
-      return clearResult;
+      return { status: clearResult };
     };
     try {
       const mutableOpts = { base64: dexV1.base64, expectedSha256: dexV1.expectedSha256 };
@@ -3240,6 +3250,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
       assert.equal(passedArtifacts[1]?.expectedSha256, dexV1.expectedSha256);
       assert.notEqual(passedArtifacts[0], mutableOpts);
       assert.equal(resSkipped.success, true);
+      assert.equal(resSkipped.pasteVerification, 'FAST_PATH_NOT_VERIFIED');
       assert.equal(resSkipped.clipboardCleanup, 'SKIPPED_CHANGED');
       assert.equal(JSON.stringify(resSkipped).includes(SENTINEL), false);
 
@@ -3256,7 +3267,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
       assert.equal(resFailed.clipboardCleanup, 'FAILED');
       assert.match(resFailed.details, /Clipboard cleanup: FAILED/);
 
-      // Structured MCP response payload includes clipboardCleanup independently of success
+      // Structured MCP response payload includes clipboardCleanup and pasteVerification independently of success
       const mcpCtx = {
         bridge,
         resolveTargetPackage: () => undefined,
@@ -3273,10 +3284,11 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         dismissKeyboard: false,
       });
       assert.equal(mcpRes?.structuredContent?.success, true);
+      assert.equal(mcpRes?.structuredContent?.pasteVerification, 'FAST_PATH_NOT_VERIFIED');
       assert.equal(mcpRes?.structuredContent?.clipboardCleanup, 'SKIPPED_CHANGED');
       assert.equal(JSON.stringify(mcpRes).includes(SENTINEL), false);
 
-      // Paste failure still triggers nonce-guarded cleanup and preserves original paste error
+      // Paste failure still triggers nonce-guarded cleanup and preserves TextInputError diagnostics
       pasteShouldFail = true;
       clearResult = 'CLEARED';
       await assert.rejects(
@@ -3289,7 +3301,9 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
           clipboardCleanupDelayMs: 0,
         }),
         (err: unknown) => {
-          assert.ok(err instanceof Error);
+          assert.ok(err instanceof TextInputError);
+          assert.equal(err.code, 'PASTE_FAILED');
+          assert.equal(err.clipboardCleanup, 'CLEARED');
           assert.match(err.message, /ADB command failed \[sensitive payload omitted\] \(code 1\)/);
           assert.match(err.message, /\[Clipboard cleanup: CLEARED\]/);
           assert.equal(err.message.includes(SENTINEL), false);
@@ -3299,7 +3313,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
     } finally {
       ClipboardHelper.validateCleanRoomArtifact = origValidate;
       ClipboardHelper.setClipboardWithStdin = origSetStdin;
-      ClipboardHelper.clearClipboard = origClear;
+      ClipboardHelper.clearClipboardWithDetail = origClearDetail;
     }
   }
 
@@ -3527,6 +3541,211 @@ test('Phase 5B: ADB shell_v2 capability gate, shell -T args, binary stdin/EOF, s
         err instanceof Error &&
         err.message === 'ADB command failed [sensitive payload omitted]' &&
         !err.message.includes(sentinel)
+    );
+  }
+});
+
+test('PR-B: verification-first cleanup order, 1x 250ms retry, strict normalization, UNCONFIRMED/UNSUPPORTED clear, and TextInputError MCP card', async (t) => {
+  const sentinel = 'PRB_SECRET_SENTINEL_7a1e';
+  const serial = 'prb-serial';
+  const fakeDex: CleanRoomDexArtifact = {
+    base64: Buffer.from('dex\n038\0prb-fake-dex', 'ascii').toString('base64'),
+    expectedSha256: crypto.createHash('sha256').update(Buffer.from('dex\n038\0prb-fake-dex', 'ascii')).digest('hex'),
+  };
+  const nonce = ClipboardHelper.generateNonce();
+  const remotePath = `/data/local/tmp/devgen-lite-clip-cleanroom-${fakeDex.expectedSha256}.dex`;
+
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const clipboardSourcePath = path.join(srcRoot, 'touch', 'clipboard-helper.ts');
+  const adbBridgeUrl = pathToFileURL(path.join(srcRoot, 'device', 'adb-bridge.ts')).href;
+  const dexDeployerUrl = pathToFileURL(path.join(srcRoot, 'touch', 'dex-deployer.ts')).href;
+  const cleanRoomDexUrl = pathToFileURL(path.join(srcRoot, 'touch', 'clean-room-clip-dex.ts')).href;
+  const allowlistDecl = 'const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([]);';
+  const patched = fs.readFileSync(clipboardSourcePath, 'utf8')
+    .replace(allowlistDecl, `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze(${JSON.stringify([fakeDex.expectedSha256])});`)
+    .replace("'../device/adb-bridge.js'", JSON.stringify(adbBridgeUrl))
+    .replace("'./dex-deployer.js'", JSON.stringify(dexDeployerUrl))
+    .replace("'./clean-room-clip-dex.js'", JSON.stringify(cleanRoomDexUrl));
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-prb-clip-test-'));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  const tempFile = path.join(tempDir, 'clipboard-helper.ts');
+  fs.writeFileSync(tempFile, patched, 'utf8');
+  const testMod = (await import(pathToFileURL(tempFile).href)) as typeof import('../touch/clipboard-helper.js');
+  t.after(() => testMod.ClipboardHelper.clearDeploymentCache());
+
+  // 1. Verification-first ordering + 1x 250ms empty-field retry + VERIFIED_EXACT
+  {
+    const events: string[] = [];
+    let dumpCount = 0;
+    const origValidate = ClipboardHelper.validateCleanRoomArtifact;
+    const origSet = ClipboardHelper.setClipboardWithStdin;
+    const origClearDetail = ClipboardHelper.clearClipboardWithDetail;
+    const bridge = {
+      resolveActiveSerial: async () => serial,
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === 'input keyevent 279') events.push('paste');
+        return '';
+      },
+      dumpUiHierarchy: async () => {
+        dumpCount++;
+        events.push(`verify_${dumpCount}`);
+        const text = dumpCount === 1 ? '' : 'বাংলা-ok';
+        return `<hierarchy><node package="com.example" class="android.widget.EditText" focused="true" text="${text}" bounds="[0,0][100,100]"/></hierarchy>`;
+      },
+    } as unknown as AdbBridge;
+    ClipboardHelper.validateCleanRoomArtifact = () => {};
+    ClipboardHelper.setClipboardWithStdin = async () => { events.push('set'); return true; };
+    ClipboardHelper.clearClipboardWithDetail = async () => { events.push('clear'); return { status: 'CLEARED' }; };
+    try {
+      const res = await new TouchEngine(bridge).inputText('বাংলা-ok', {
+        serial,
+        verifyDelivery: true,
+        dismissKeyboard: false,
+        useCleanRoomClipboard: true,
+        cleanRoomDex: fakeDex,
+      });
+      assert.deepEqual(events, ['set', 'paste', 'verify_1', 'verify_2', 'clear']);
+      assert.equal(res.pasteVerification, 'VERIFIED_EXACT');
+      assert.equal(res.clipboardCleanup, 'CLEARED');
+      assert.deepEqual(res.clipboardCleanupDetail, { status: 'CLEARED' });
+
+      // 2. Strict full-field normalization: trimmed matches VERIFIED_NORMALIZED, substring throws MISMATCHED after cleanup
+      dumpCount = 0;
+      bridge.dumpUiHierarchy = async () =>
+        `<hierarchy><node package="com.example" class="android.widget.EditText" focused="true" text="  বাংলা-ok  " bounds="[0,0][100,100]"/></hierarchy>`;
+      const normRes = await new TouchEngine(bridge).inputText('বাংলা-ok', {
+        serial,
+        verifyDelivery: true,
+        dismissKeyboard: false,
+        useCleanRoomClipboard: true,
+        cleanRoomDex: fakeDex,
+      });
+      assert.equal(normRes.pasteVerification, 'VERIFIED_NORMALIZED');
+
+      // Substring-only must FAIL with MISMATCHED and preserve cleanup detail on TextInputError
+      events.length = 0;
+      bridge.dumpUiHierarchy = async () => {
+        events.push('verify_sub');
+        return `<hierarchy><node package="com.example" class="android.widget.EditText" focused="true" text="prefix বাংলা-ok suffix" bounds="[0,0][100,100]"/></hierarchy>`;
+      };
+      let capturedErr: unknown;
+      try {
+        await new TouchEngine(bridge).inputText('বাংলা-ok', {
+          serial,
+          verifyDelivery: true,
+          dismissKeyboard: false,
+          useCleanRoomClipboard: true,
+          cleanRoomDex: fakeDex,
+        });
+      } catch (err) {
+        capturedErr = err;
+      }
+      assert.ok(capturedErr instanceof TextInputError);
+      assert.equal(capturedErr.code, 'INPUT_VERIFICATION_FAILED');
+      assert.equal(capturedErr.pasteVerification, 'MISMATCHED');
+      assert.equal(capturedErr.clipboardCleanup, 'CLEARED');
+      assert.deepEqual(events, ['set', 'paste', 'verify_sub', 'clear']);
+
+      // MCP handler returns structured error card with preserved diagnostics
+      const mcpCtx = {
+        bridge,
+        resolveTargetPackage: () => undefined,
+        invalidateSettledFreshness: () => {},
+        readInteractionSource: async () => undefined,
+        touchEngine: { inputText: async () => { throw capturedErr; } },
+      } as unknown as ServerContext;
+      const errCard = await handleTouchTool(mcpCtx, 'devgen_lite_input_text', {
+        text: `বাংলা-${sentinel}`,
+        verifyDelivery: true,
+        settle: false,
+        dismissKeyboard: false,
+      });
+      assert.equal(errCard?.isError, true);
+      assert.equal(errCard?.structuredContent?.success, false);
+      assert.equal(errCard?.structuredContent?.pasteVerification, 'MISMATCHED');
+      assert.equal(errCard?.structuredContent?.clipboardCleanup, 'CLEARED');
+      assert.equal(JSON.stringify(errCard).includes(sentinel), false);
+    } finally {
+      ClipboardHelper.validateCleanRoomArtifact = origValidate;
+      ClipboardHelper.setClipboardWithStdin = origSet;
+      ClipboardHelper.clearClipboardWithDetail = origClearDetail;
+    }
+  }
+
+  // 3. clearClipboardWithDetail: UNSUPPORTED (no shell_v2), UNCONFIRMED (timeout / null exit), FAILED (structured error)
+  {
+    const makeClearBridge = (
+      behavior: (cmd: string) => Promise<{ stdout: string; stderr: string; exitCode: number | null }>
+    ) => ({
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === `sha256sum ${remotePath} 2>/dev/null`) return `${fakeDex.expectedSha256}  ${remotePath}`;
+        if (cmd === 'command -v sha256sum 2>/dev/null') return '/system/bin/sha256sum';
+        return '';
+      },
+      executeShellWithStdinResult: async (_s: string, cmd: string) => behavior(cmd),
+    }) as unknown as AdbBridge;
+
+    const noV2 = makeClearBridge(async () => { throw new Error(SHELL_V2_UNAVAILABLE_MESSAGE); });
+    assert.deepEqual(
+      await testMod.ClipboardHelper.clearClipboardWithDetail(noV2, 'prb-c-nov2', nonce, fakeDex),
+      { status: 'UNSUPPORTED', reason: 'SHELL_V2_UNAVAILABLE' }
+    );
+
+    const timedOut = makeClearBridge(async () => { throw new Error('ADB command timed out after 15000ms [sensitive payload omitted]'); });
+    assert.deepEqual(
+      await testMod.ClipboardHelper.clearClipboardWithDetail(timedOut, 'prb-c-to', nonce, fakeDex),
+      { status: 'UNCONFIRMED', reason: 'TIMEOUT' }
+    );
+
+    const invokeErr = makeClearBridge(async () => ({ stdout: 'DEVGEN_CLIP_ERR:INVOKE_FAILED:SecurityException\n', stderr: '', exitCode: 5 }));
+    assert.deepEqual(
+      await testMod.ClipboardHelper.clearClipboardWithDetail(invokeErr, 'prb-c-inv', nonce, fakeDex),
+      { status: 'FAILED', reason: 'INVOKE_FAILED', exceptionClass: 'SecurityException' }
+    );
+
+    const nullExit = makeClearBridge(async () => ({ stdout: '', stderr: '', exitCode: null }));
+    assert.deepEqual(
+      await testMod.ClipboardHelper.clearClipboardWithDetail(nullExit, 'prb-c-null', nonce, fakeDex),
+      { status: 'UNCONFIRMED', reason: 'AMBIGUOUS_WRITE' }
+    );
+
+    // 4. recoverAfterAmbiguousSet: never reports confirmed CLEARED when remote SET state is ambiguous
+    const psHeader = 'UID        PID  PPID C STIME TTY          TIME CMD';
+    const psActive = makeClearBridge(async (cmd) =>
+      cmd === 'ps -ef'
+        ? { stdout: `${psHeader}\nshell      123     1 0 12:00 ?        00:00:00 app_process /data/local/tmp devgen.DevGenClip set ${nonce}`, stderr: '', exitCode: 0 }
+        : { stdout: 'DEVGEN_CLIP_CLEAR_OK', stderr: '', exitCode: 0 }
+    );
+    assert.deepEqual(
+      await testMod.ClipboardHelper.recoverAfterAmbiguousSet(psActive, 'prb-r-active', nonce, fakeDex),
+      { status: 'UNCONFIRMED', reason: 'REMOTE_SET_MAY_BE_ACTIVE' }
+    );
+
+    const psClearOk = makeClearBridge(async (cmd) =>
+      cmd === 'ps -ef'
+        ? { stdout: `${psHeader}\nshell       99     1 0 12:00 ?        00:00:00 /system/bin/sh`, stderr: '', exitCode: 0 }
+        : { stdout: 'DEVGEN_CLIP_CLEAR_OK', stderr: '', exitCode: 0 }
+    );
+    assert.deepEqual(
+      await testMod.ClipboardHelper.recoverAfterAmbiguousSet(psClearOk, 'prb-r-ok', nonce, fakeDex),
+      { status: 'UNCONFIRMED', reason: 'BEST_EFFORT_CLEAR_OK_REMOTE_SET_AMBIGUOUS' }
+    );
+
+    const psSkipped = makeClearBridge(async (cmd) =>
+      cmd === 'ps -ef'
+        ? { stdout: `${psHeader}\nshell       99     1 0 12:00 ?        00:00:00 /system/bin/sh`, stderr: '', exitCode: 0 }
+        : { stdout: 'DEVGEN_CLIP_CLEAR_SKIPPED_CHANGED', stderr: '', exitCode: 0 }
+    );
+    assert.deepEqual(
+      await testMod.ClipboardHelper.recoverAfterAmbiguousSet(psSkipped, 'prb-r-skip', nonce, fakeDex),
+      { status: 'UNCONFIRMED', reason: 'EMPTY_OR_REPLACED_AFTER_AMBIGUOUS_SET' }
+    );
+
+    const psBadFormat = makeClearBridge(async () => ({ stdout: 'unrecognized output', stderr: '', exitCode: 0 }));
+    assert.deepEqual(
+      await testMod.ClipboardHelper.recoverAfterAmbiguousSet(psBadFormat, 'prb-r-bad', nonce, fakeDex),
+      { status: 'UNCONFIRMED', reason: 'AMBIGUOUS_WRITE' }
     );
   }
 });

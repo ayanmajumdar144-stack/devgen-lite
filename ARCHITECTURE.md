@@ -114,3 +114,8 @@ Evidence comparison evaluates live observations without a parity grade. Explicit
 `npm run check` runs the full pipeline above (excluding protocol-only launch). `npm run test:all` runs `check:arch`, `test:context`, `test:visual`, and `test:protocol`. GitHub Actions (`.github/workflows/ci.yml`) runs `npm ci`, `npm audit --omit=dev --audit-level=high`, `npm run check`, and `npm run test-mcp -- --protocol-only` on Node.js `22.x` and `24.x`.
 
 Live-device behavior, timing/fidelity, security, package installation, and client compatibility require separate evidence. Passing checks is not release certification. See [AGENTS.md](AGENTS.md) for approval and collaboration rules.
+
+## Offline rollback & recovery snapshot (pre-PR-C requirement)
+
+- **PR-B rollback (clean-room inactive):** Revert the PR-B commit or restore the pre-PR-B checksum-verified offline runtime snapshot; no device DEX change is required because `activeTarget` remains `"legacyEmbedded"`.
+- **Future PR-C promotion rollback (offline, no rebuild/network):** Before switching `activeTarget` to `"cleanRoom"`, retain a checksum-verified (`SHA256SUMS`) offline snapshot containing pre-built `dist/` (excluding `dist/testing/**`), `package.json`, `package-lock.json`, runtime `node_modules/`, `android-helpers/dex-manifest.json`, and `scripts/verify-dex.mjs`. Restore that snapshot offline, verify `SHA256SUMS` and `node scripts/verify-dex.mjs`, and restart the MCP server; legacy `/data/local/tmp/devgen-lite-clip.dex` remains untouched at its separate path. Align the git revert asynchronously after recovery.

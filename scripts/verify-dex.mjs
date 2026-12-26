@@ -8,6 +8,7 @@ const MANIFEST_PATH = path.join(ROOT, 'android-helpers', 'dex-manifest.json');
 const CANONICAL_BASE64_REGEX = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const DEX_MAGIC_REGEX = /^dex\n\d{3}\0$/;
 const ALLOWLIST_REGEX = /const\s+TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST(?:\s*:[^=]+)?\s*=\s*Object\.freeze\(\s*\[([^\]]*)\]\s*\)/;
+const ACTIVE_TARGET_CONST_REGEX = /const\s+ACTIVE_CLIP_TARGET(?:\s*:[^=]+)?\s*=\s*'([^']+)'/;
 
 function extractAndVerifyDexPayload({ rootDir, name, label, tsWrapper, base64Constant, expected, allowSkipIfMissing }) {
   if (!expected || !expected.sha256 || !expected.byteSize || !expected.dexVersion) {
@@ -82,6 +83,12 @@ export function verifyProductionTargetConsistency(rootDir, manifest) {
   }
   const allowlistBody = allowlistMatch[1].trim();
   const isAllowlistEmpty = allowlistBody.length === 0;
+  const activeTargetConstMatch = ACTIVE_TARGET_CONST_REGEX.exec(source);
+  if (activeTargetConstMatch && activeTargetConstMatch[1] !== clip.activeTarget) {
+    throw new Error(
+      `Production target mismatch: ACTIVE_CLIP_TARGET is "${activeTargetConstMatch[1]}" but manifest activeTarget is "${clip.activeTarget}".`
+    );
+  }
   const usesLegacySetClipboard = /static\s+async\s+setClipboard[\s\S]*?ensureDeployerSafe\(legacyDeployer/.test(source);
 
   if (clip.activeTarget === 'legacyEmbedded') {
