@@ -4924,3 +4924,293 @@ test('Gate 4 Task 3: clean-room clipboard failures normalize to safe TextInputEr
     assert.equal(commands.includes('input keyevent 279'), false);
   }
 });
+
+test('Gate 4 Task 4: bounded recovery timeout budget, clamping, AbortSignal, shell_v2 probe, and standalone/legacy preservation', async (t) => {
+  const realDateNow = Date.now;
+  const fakeDexBytes = Buffer.from('dex\n038\0g4-task4-fake-dex', 'ascii');
+  const fakeDex: CleanRoomDexArtifact = {
+    base64: fakeDexBytes.toString('base64'),
+    expectedSha256: crypto.createHash('sha256').update(fakeDexBytes).digest('hex'),
+  };
+  const remotePath = `/data/local/tmp/devgen-lite-clip-cleanroom-${fakeDex.expectedSha256}.dex`;
+  const psHeader = 'UID        PID  PPID C STIME TTY          TIME CMD';
+  const benignPs = `${psHeader}\nshell       99     1 0 12:00 ?        00:00:00 /system/bin/sh`;
+
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const clipboardSourcePath = path.join(srcRoot, 'touch', 'clipboard-helper.ts');
+  const adbBridgeUrl = pathToFileURL(path.join(srcRoot, 'device', 'adb-bridge.ts')).href;
+  const dexDeployerUrl = pathToFileURL(path.join(srcRoot, 'touch', 'dex-deployer.ts')).href;
+  const cleanRoomDexUrl = pathToFileURL(path.join(srcRoot, 'touch', 'clean-room-clip-dex.ts')).href;
+  const allowlistDecl = 'const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([]);';
+  const patched = fs.readFileSync(clipboardSourcePath, 'utf8')
+    .replace(allowlistDecl, `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze(${JSON.stringify([fakeDex.expectedSha256])});`)
+    .replace("'../device/adb-bridge.js'", JSON.stringify(adbBridgeUrl))
+    .replace("'./dex-deployer.js'", JSON.stringify(dexDeployerUrl))
+    .replace("'./clean-room-clip-dex.js'", JSON.stringify(cleanRoomDexUrl));
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-g4-t4-'));
+  const tempFile = path.join(tempDir, 'clipboard-helper.ts');
+  fs.writeFileSync(tempFile, patched, 'utf8');
+  const testMod = (await import(pathToFileURL(tempFile).href)) as typeof import('../touch/clipboard-helper.js');
+  const nonce = testMod.ClipboardHelper.generateNonce();
+  const spawnedPids: number[] = [];
+
+  t.after(() => {
+    Date.now = realDateNow;
+    for (const pid of spawnedPids) {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* already exited */ }
+    }
+    testMod.ClipboardHelper.clearDeploymentCache();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  // 1 & 2. Shared 8s recovery deadline + remaining-budget clamping for ps -ef (<=3s) and clear
+  {
+    let clockOffset = 0;
+    const base = realDateNow();
+    Date.now = () => base + clockOffset;
+    const seen: Array<{ cmd: string; timeoutMs: number | undefined; hasSignal: boolean }> = [];
+    const bridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === `sha256sum ${remotePath} 2>/dev/null`) return `${fakeDex.expectedSha256}  ${remotePath}`;
+        return '';
+      },
+      executeShellWithStdinResult: async (_s: string, cmd: string, _stdin: unknown, timeoutMs?: number, _sens?: boolean, signal?: AbortSignal) => {
+        seen.push({ cmd, timeoutMs, hasSignal: Boolean(signal) });
+        if (cmd === 'ps -ef') {
+          clockOffset += 5200;
+          return { stdout: benignPs, stderr: '', exitCode: 0 };
+        }
+        return { stdout: 'DEVGEN_CLIP_CLEAR_OK', stderr: '', exitCode: 0 };
+      },
+    } as unknown as AdbBridge;
+
+    const detail = await testMod.ClipboardHelper.recoverAfterAmbiguousSet(bridge, 'g4-t4-clamp', nonce, fakeDex);
+    Date.now = realDateNow;
+    assert.deepEqual(detail, { status: 'UNCONFIRMED', reason: 'BEST_EFFORT_CLEAR_OK_REMOTE_SET_AMBIGUOUS' });
+    assert.notEqual(detail.status, 'CLEARED');
+    const psCall = seen.find((c) => c.cmd === 'ps -ef');
+    const clearCall = seen.find((c) => c.cmd.includes('devgen.DevGenClip clear '));
+    assert.equal(psCall?.timeoutMs, 3000, 'ps -ef must be capped at 3000ms');
+    assert.ok(clearCall && clearCall.timeoutMs === 2800, `clear must be clamped to 2800ms remaining, got ${clearCall?.timeoutMs}`);
+  }
+
+  // 3. Recovery skips clear when < 250ms remains and returns UNCONFIRMED / TIMEOUT
+  {
+    let clockOffset = 0;
+    const base = realDateNow();
+    Date.now = () => base + clockOffset;
+    let clearCalled = false;
+    const bridge = {
+      executeShell: async (_s: string, cmd: string) =>
+        cmd === `sha256sum ${remotePath} 2>/dev/null` ? `${fakeDex.expectedSha256}  ${remotePath}` : '',
+      executeShellWithStdinResult: async (_s: string, cmd: string) => {
+        if (cmd === 'ps -ef') {
+          clockOffset += 7800; // 200ms left < 250ms min step
+          return { stdout: benignPs, stderr: '', exitCode: 0 };
+        }
+        clearCalled = true;
+        return { stdout: 'DEVGEN_CLIP_CLEAR_OK', stderr: '', exitCode: 0 };
+      },
+    } as unknown as AdbBridge;
+
+    const detail = await testMod.ClipboardHelper.recoverAfterAmbiguousSet(bridge, 'g4-t4-skip', nonce, fakeDex);
+    Date.now = realDateNow;
+    assert.equal(clearCalled, false, 'clear must not start when < 250ms remains');
+    assert.deepEqual(detail, { status: 'UNCONFIRMED', reason: 'TIMEOUT' });
+  }
+
+  // 4. Uncached DEX deployment inside recovery receives the shared deadline and returns UNCONFIRMED / TIMEOUT
+  {
+    let clockOffset = 0;
+    const base = realDateNow();
+    Date.now = () => base + clockOffset;
+    let shaTimeoutSeen: number | undefined;
+    let clearRan = false;
+    const bridge = {
+      executeShell: async (_s: string, cmd: string, timeoutMs?: number, _sens?: boolean, signal?: AbortSignal) => {
+        if (cmd === `sha256sum ${remotePath} 2>/dev/null`) {
+          shaTimeoutSeen = timeoutMs;
+          // Exhaust budget during deploy verification
+          clockOffset += 7000;
+          return new Promise<string>((_res, rej) => {
+            signal?.addEventListener('abort', () => rej(createAbortError('deadline hit')), { once: true });
+          });
+        }
+        return '';
+      },
+      executeShellWithStdinResult: async (_s: string, cmd: string) => {
+        if (cmd === 'ps -ef') {
+          clockOffset += 2000;
+          return { stdout: benignPs, stderr: '', exitCode: 0 };
+        }
+        clearRan = true;
+        return { stdout: 'DEVGEN_CLIP_CLEAR_OK', stderr: '', exitCode: 0 };
+      },
+    } as unknown as AdbBridge;
+
+    const detail = await testMod.ClipboardHelper.recoverAfterAmbiguousSet(bridge, 'g4-t4-dex', nonce, fakeDex);
+    Date.now = realDateNow;
+    assert.ok(shaTimeoutSeen !== undefined && shaTimeoutSeen <= 6000, `expected bounded sha256sum timeout <= 6000ms, got ${shaTimeoutSeen}`);
+    assert.equal(clearRan, false, 'clear must not run if deployment hits shared deadline');
+    assert.deepEqual(detail, { status: 'UNCONFIRMED', reason: 'TIMEOUT' });
+  }
+
+  // 4b. Pre-verified cache entry is NOT invalidated when a caller budget timeout interrupts clear
+  {
+    const serial = 'g4-t4-cache-keep';
+    let shaCalls = 0;
+    const bridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === `sha256sum ${remotePath} 2>/dev/null`) {
+          shaCalls++;
+          return `${fakeDex.expectedSha256}  ${remotePath}`;
+        }
+        return '';
+      },
+      executeShellWithStdinResult: async (_s: string, cmd: string) => {
+        if (cmd.includes('devgen.DevGenClip set ')) return { stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 };
+        throw new Error('ADB command timed out after 500ms [sensitive payload omitted]');
+      },
+    } as unknown as AdbBridge;
+    await testMod.ClipboardHelper.setClipboardWithStdin(bridge, 'synthetic', serial, nonce, fakeDex);
+    assert.equal(shaCalls, 1);
+    const timeoutClear = await testMod.ClipboardHelper.clearClipboardWithDetail(bridge, serial, nonce, fakeDex, {
+      deadlineAt: Date.now() + 2000,
+    });
+    assert.deepEqual(timeoutClear, { status: 'UNCONFIRMED', reason: 'TIMEOUT' });
+    // Next call must reuse cached verified deployment (no extra sha256sum)
+    await testMod.ClipboardHelper.setClipboardWithStdin(bridge, 'synthetic2', serial, nonce, fakeDex);
+    assert.equal(shaCalls, 1, 'timeout must not invalidate a valid DEX cache entry');
+  }
+
+  // 5. Shell-v2 capability probe receives a bounded timeout clamped to caller budget
+  {
+    let execTimeoutSeen: number | undefined;
+    const bridge = new AdbBridge({ adbPath: '__DISABLED__', defaultTimeoutMs: 15000 });
+    bridge.exec = async (args, timeoutMs) => {
+      assert.deepEqual(args, ['-s', 'g4-t4-v2probe', 'features']);
+      execTimeoutSeen = timeoutMs;
+      return 'stat_v2\ncmd\n';
+    };
+    await assert.rejects(
+      bridge.executeShellWithStdinResult('g4-t4-v2probe', 'ps -ef', Buffer.alloc(0), 1200, true),
+      (err: unknown) => err instanceof Error && err.message === SHELL_V2_UNAVAILABLE_MESSAGE
+    );
+    assert.equal(execTimeoutSeen, 1200, 'supportsShellV2 probe must inherit clamped caller timeout');
+  }
+
+  // 6. AbortSignal cancellation terminates real executeShellV2Process child process (no orphan)
+  {
+    const pidFile = path.join(tempDir, 'g4-t4-v2-abort.pid');
+    const script = `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
+    const controller = new AbortController();
+    const poll = setInterval(() => {
+      if (fs.existsSync(pidFile)) {
+        clearInterval(poll);
+        controller.abort(createAbortError('abort v2'));
+      }
+    }, 15);
+    t.after(() => clearInterval(poll));
+
+    await assert.rejects(
+      executeShellV2Process(process.execPath, ['--input-type=module', '-e', script], 'synthetic', {
+        timeoutMs: 10000,
+        sensitive: true,
+        signal: controller.signal,
+      }),
+      (err: unknown) => isAbortError(err)
+    );
+    clearInterval(poll);
+    const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    spawnedPids.push(pid);
+    let exited = false;
+    const waitDeadline = realDateNow() + 2500;
+    while (realDateNow() < waitDeadline) {
+      try {
+        process.kill(pid, 0);
+        await new Promise((r) => setTimeout(r, 25));
+      } catch {
+        exited = true;
+        break;
+      }
+    }
+    assert.equal(exited, true, `aborted executeShellV2Process child PID ${pid} must exit`);
+  }
+
+  // 7 & 8. SET uses independent 8,000ms budget; recovery preserves specific reason when budget not exhausted, TIMEOUT when exhausted
+  {
+    let setTimeoutSeen: number | undefined;
+    let clockOffset = 0;
+    const base = realDateNow();
+    Date.now = () => base + clockOffset;
+    const bridge = {
+      executeShell: async (_s: string, cmd: string) =>
+        cmd === `sha256sum ${remotePath} 2>/dev/null` ? `${fakeDex.expectedSha256}  ${remotePath}` : '',
+      executeShellWithStdinResult: async (_s: string, cmd: string, _stdin: unknown, timeoutMs?: number) => {
+        if (cmd.includes('devgen.DevGenClip set ')) {
+          setTimeoutSeen = timeoutMs;
+          return { stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 };
+        }
+        if (cmd === 'ps -ef') {
+          return { stdout: benignPs, stderr: '', exitCode: 0 };
+        }
+        // Specific failure while budget still remains -> preserve BEST_EFFORT_CLEAR_FAILED_AFTER_AMBIGUOUS_SET
+        return { stdout: 'DEVGEN_CLIP_ERR:INVOKE_FAILED:SecurityException', stderr: '', exitCode: 5 };
+      },
+    } as unknown as AdbBridge;
+    await testMod.ClipboardHelper.setClipboardWithStdin(bridge, 'synthetic', 'g4-t4-set-budget', nonce, fakeDex);
+    assert.equal(setTimeoutSeen, 8000, 'SET must use CLEAN_ROOM_SET_TIMEOUT_MS (8000ms)');
+    const specific = await testMod.ClipboardHelper.recoverAfterAmbiguousSet(bridge, 'g4-t4-set-budget', nonce, fakeDex);
+    assert.deepEqual(specific, {
+      status: 'UNCONFIRMED',
+      reason: 'BEST_EFFORT_CLEAR_FAILED_AFTER_AMBIGUOUS_SET',
+      exceptionClass: 'SecurityException',
+    });
+
+    // Clear hits deadline exhaustion -> UNCONFIRMED / TIMEOUT
+    bridge.executeShellWithStdinResult = async (_s: string, cmd: string) => {
+      if (cmd === 'ps -ef') return { stdout: benignPs, stderr: '', exitCode: 0 };
+      clockOffset += 8100;
+      throw new Error('ADB command timed out after 8000ms [sensitive payload omitted]');
+    };
+    const exhausted = await testMod.ClipboardHelper.recoverAfterAmbiguousSet(bridge, 'g4-t4-set-budget', nonce, fakeDex);
+    Date.now = realDateNow;
+    assert.deepEqual(exhausted, { status: 'UNCONFIRMED', reason: 'TIMEOUT' });
+  }
+
+  // 9. Standalone clear retains existing inherited timeout (timeoutMs === undefined -> default 15,000ms)
+  {
+    let clearTimeoutSeen: number | undefined = 999;
+    const bridge = {
+      executeShell: async (_s: string, cmd: string) =>
+        cmd === `sha256sum ${remotePath} 2>/dev/null` ? `${fakeDex.expectedSha256}  ${remotePath}` : '',
+      executeShellWithStdinResult: async (_s: string, _cmd: string, _stdin: unknown, timeoutMs?: number) => {
+        clearTimeoutSeen = timeoutMs;
+        return { stdout: 'DEVGEN_CLIP_CLEAR_OK', stderr: '', exitCode: 0 };
+      },
+    } as unknown as AdbBridge;
+    const detail = await testMod.ClipboardHelper.clearClipboardWithDetail(bridge, 'g4-t4-standalone', nonce, fakeDex);
+    assert.deepEqual(detail, { status: 'CLEARED' });
+    assert.equal(clearTimeoutSeen, undefined, 'standalone clear must keep inherited 15,000ms default');
+  }
+
+  // 10. Legacy setClipboard() behavior remains unchanged
+  {
+    let legacyTimeoutSeen: number | undefined = 999;
+    let legacyPathUsed = '';
+    const bridge = {
+      executeShell: async (_s: string, cmd: string, timeoutMs?: number) => {
+        if (cmd.startsWith('sha256sum /data/local/tmp/devgen-lite-clip.dex')) {
+          return '9e2edecee32ec680b32fc437db083f04a2d450c689eed0d9d629e141b898fe40  /data/local/tmp/devgen-lite-clip.dex';
+        }
+        legacyPathUsed = cmd;
+        legacyTimeoutSeen = timeoutMs;
+        return 'DEVGEN_CLIP_OK';
+      },
+    } as unknown as AdbBridge;
+    const ok = await testMod.ClipboardHelper.setClipboard(bridge, 'বাংলা-legacy', 'g4-t4-legacy');
+    assert.equal(ok, true);
+    assert.match(legacyPathUsed, /^CLASSPATH=\/data\/local\/tmp\/devgen-lite-clip\.dex app_process/);
+    assert.equal(legacyTimeoutSeen, undefined, 'legacy setClipboard timeout must stay unchanged');
+  }
+});
