@@ -21,6 +21,8 @@
       },
       "cleanRoom": {
         "status": "ci_reproducible_pending_device_validation",
+        "tsWrapper": "src/touch/clean-room-clip-dex.ts",
+        "base64Constant": "CLEAN_ROOM_CLIP_DEX_BASE64",
         "dexVersion": "038",
         "byteSize": 8556,
         "sha256": "a421045dd0a8ab2e13f11eb6c31c4bff066e2add5d49b4b25594acbbd41cd231"
