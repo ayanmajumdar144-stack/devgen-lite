@@ -117,5 +117,42 @@ Live-device behavior, timing/fidelity, security, package installation, and clien
 
 ## Offline rollback & recovery snapshot (pre-PR-C requirement)
 
-- **PR-B rollback (clean-room inactive):** Revert the PR-B commit or restore the pre-PR-B checksum-verified offline runtime snapshot; no device DEX change is required because `activeTarget` remains `"legacyEmbedded"`.
-- **Future PR-C promotion rollback (offline, no rebuild/network):** Before switching `activeTarget` to `"cleanRoom"`, retain a checksum-verified (`SHA256SUMS`) offline snapshot containing pre-built `dist/` (excluding `dist/testing/**`), `package.json`, `package-lock.json`, runtime `node_modules/`, `android-helpers/dex-manifest.json`, and `scripts/verify-dex.mjs`. Restore that snapshot offline, verify `SHA256SUMS` and `node scripts/verify-dex.mjs`, and restart the MCP server; legacy `/data/local/tmp/devgen-lite-clip.dex` remains untouched at its separate path. Align the git revert asynchronously after recovery.
+- **PR-B rollback (clean-room inactive):** Revert the PR-B commit or restore the pre-PR-B checksum-verified offline runtime snapshot; no device DEX change is required because `ACTIVE_CLIP_TARGET` remains `'legacyEmbedded'`.
+- **Note on npm tarballs:** `package.json` `files` excludes `android-helpers/dex-manifest.json`, `scripts/verify-dex.mjs`, and `src/touch/*.ts`, so an npm release tarball alone cannot run `node scripts/verify-dex.mjs` offline. Offline rollback snapshots must therefore be archived explicitly (stored in **two independent offline locations** outside the working tree).
+- **Required offline snapshot contents (pre-promotion baseline):**
+  - `dist/` (excluding `dist/testing/**`)
+  - `package.json` and `package-lock.json`
+  - Production `node_modules/` (matching `npm ci --omit=dev`)
+  - `android-helpers/dex-manifest.json`
+  - `scripts/verify-dex.mjs`
+  - All `src/touch/*.ts` wrapper files read by `scripts/verify-dex.mjs`:
+    - `src/touch/clipboard-helper.ts`
+    - `src/touch/clean-room-clip-dex.ts`
+    - `src/touch/inspect-helper.ts`
+    - `src/touch/pinch-helper.ts`
+  - `SNAPSHOT-META.json` (source commit SHA, Node.js version, creation timestamp, `activeTarget`, `allowlistEmpty`)
+  - `SHA256SUMS` covering every file in the archive (with the digest of the archive and `SHA256SUMS` itself recorded out of band)
+- **Pinned embedded DEX anchors for offline verification:**
+  - `DevGenClip` (`legacyEmbedded`, active): `DEX 035`, `2,948 B`, `sha256=9e2edecee32ec680b32fc437db083f04a2d450c689eed0d9d629e141b898fe40`
+  - `DevGenClip` (`cleanRoom`, inactive): `DEX 038`, `8,556 B`, `sha256=a421045dd0a8ab2e13f11eb6c31c4bff066e2add5d49b4b25594acbbd41cd231`
+  - `DevGenInspect` (`legacyEmbedded`): `DEX 035`, `5,832 B`, `sha256=a79147b2a7a71a95951d09f1950af429fdb7ee4041d2b31b89bded80a2886453`
+  - `DevGenPinch` (`legacyEmbedded`): `DEX 035`, `4,268 B`, `sha256=ecef011d7a31be8c27326b043163b0ab1707eb93cea9b5e34c3710a8f9650a3a`
+- **Offline verification & restore procedure (no network, no rebuild, no dev toolchain required):**
+  1. Verify the snapshot archive SHA-256 matches the out-of-band record (`sha256sum` / `Get-FileHash`).
+  2. Extract the archive into a fresh staging directory (never overwrite the live runtime directory before verification succeeds).
+  3. Verify every entry in `SHA256SUMS` matches the extracted files.
+  4. Run `node scripts/verify-dex.mjs` in staging and confirm all 4 DEX entries pass and output reports `activeTarget=legacyEmbedded (allowlistEmpty=true)`.
+  5. Stop the running MCP server cleanly (`SIGINT` or stdin EOF).
+  6. Move the failed runtime directory aside to a timestamped quarantine path (do not delete) and move the verified staging directory into place.
+  7. Restart the MCP server (`node dist/mcp/index.js`). Legacy `/data/local/tmp/devgen-lite-clip.dex` stays untouched at its separate path; any clean-room `/data/local/tmp/devgen-lite-clip-cleanroom-*.dex` file is inert once `legacyEmbedded` is active and should only be removed under separate explicit authorization.
+  8. Complete git revert / branch alignment asynchronously after service restoration.
+- **Post-recovery verification:**
+  1. Confirm stdio MCP handshake succeeds and advertises the exact 7-tool catalogue.
+  2. Confirm `node scripts/verify-dex.mjs` reports `activeTarget=legacyEmbedded (allowlistEmpty=true)`.
+  3. Under separate device authorization, verify `/data/local/tmp/devgen-lite-clip.dex` SHA-256 remains `9e2edecee32ec680b32fc437db083f04a2d450c689eed0d9d629e141b898fe40`.
+- **Rollback failure criteria (treat rollback as unsuccessful and halt):**
+  - Archive or `SHA256SUMS` mismatch, corruption, or missing file (including any required `src/touch/*.ts` wrapper).
+  - `node scripts/verify-dex.mjs` fails or reports anything other than `activeTarget=legacyEmbedded (allowlistEmpty=true)`.
+  - MCP server fails to start or fails to expose the exact 7-tool catalogue.
+  - Any recovery step pulls packages from npm/GitHub or rebuilds from unverified source.
+  - When checked under separate device authorization, the legacy device DEX hash does not match `9e2edecee32ec680b32fc437db083f04a2d450c689eed0d9d629e141b898fe40`.
