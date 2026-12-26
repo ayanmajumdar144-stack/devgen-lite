@@ -5266,3 +5266,240 @@ test('Gate 4 Task 4: bounded recovery timeout budget, clamping, AbortSignal, she
     assert.equal(probeCalls, 0, 'executeShellWithStdinResult must reject non-positive timeout before invoking supportsShellV2');
   }
 });
+
+test('Gate 5 S4: verificationSnapshot redacts unfocused mirrored TextView text without over-redacting unrelated UI', async () => {
+  const payload = 'Gate5-বাংলা-ok';
+  const nfdPayload = payload.normalize('NFD');
+  const legacySha = '9e2edecee32ec680b32fc437db083f04a2d450c689eed0d9d629e141b898fe40';
+  const mockLegacyShell = async (_s: string, cmd: string) => {
+    if (cmd.startsWith('sha256sum ')) return `${legacySha}  ${cmd.split(/\s+/)[1]}\n`;
+    if (cmd.includes('devgen.DevGenClip')) return 'DEVGEN_CLIP_OK\n';
+    return '';
+  };
+  const mirroredXml =
+    '<hierarchy>' +
+    '<node package="com.example.app" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]">' +
+    `<node package="com.example.app" class="android.widget.TextView" focused="false" text="Account Header" bounds="[0,0][400,60]"/>` +
+    `<node package="com.example.app" class="android.widget.EditText" focused="true" text="${payload}" bounds="[0,70][400,150]"/>` +
+    `<node package="com.example.app" class="android.widget.TextView" focused="false" text="${payload}" bounds="[0,160][400,220]"/>` +
+    `<node package="com.example.app" class="android.widget.TextView" focused="false" text="" content-desc="${payload}" bounds="[0,230][400,290]"/>` +
+    `<node package="com.example.app" class="android.widget.TextView" focused="false" text="Prefix ${payload} Suffix" bounds="[0,300][400,360]"/>` +
+    `<node package="com.example.app" class="android.widget.Button" focused="false" text="Submit" bounds="[0,370][200,440]"/>` +
+    '</node>' +
+    '</hierarchy>';
+
+  // 1-2, 6-7. Direct legacy TouchEngine path: S4 repro, content-desc, no unrelated over-redaction, JSON privacy
+  const legacyBridge = {
+    resolveActiveSerial: async () => 's4-legacy',
+    invalidateHierarchyCache: () => {},
+    executeShell: mockLegacyShell,
+    dumpUiHierarchy: async () => mirroredXml,
+  } as unknown as AdbBridge;
+  const legacyRes = await new TouchEngine(legacyBridge).inputText(payload, {
+    dismissKeyboard: false,
+    packageName: 'com.example.app',
+    useCleanRoomClipboard: false,
+  });
+  // Exact-value redaction scrubs both EditText and unfocused mirror TextView (text + content-desc)
+  assert.equal(legacyRes.verificationSnapshot?.redacted, true);
+  const snapXml = legacyRes.verificationSnapshot?.xml ?? '';
+  assert.equal(snapXml.includes('Account Header'), true, 'unrelated header must remain visible');
+  assert.equal(snapXml.includes('Submit'), true, 'unrelated button must remain visible');
+  assert.equal(snapXml.includes(`Prefix ${payload} Suffix`), true, 'non-exact substring must not be broadly redacted');
+  assert.equal(/class="android\.widget\.EditText"[^>]*text="\[REDACTED\]"/.test(snapXml), true);
+  assert.equal(/text="\[REDACTED\]" bounds="\[0,160\]\[400,220\]"/.test(snapXml), true, 'unfocused TextView mirror text must be redacted');
+  assert.equal(/content-desc="\[REDACTED\]" bounds="\[0,230\]\[400,290\]"/.test(snapXml), true, 'unfocused TextView mirror content-desc must be redacted');
+
+  // Pure exact-value check without non-exact fixture node ensures JSON.stringify(directRes) has zero occurrences
+  const pureS4Xml =
+    '<hierarchy>' +
+    '<node package="com.example.app" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]">' +
+    '<node package="com.example.app" class="android.widget.TextView" focused="false" text="Account Header" bounds="[0,0][400,60]"/>' +
+    `<node package="com.example.app" class="android.widget.EditText" focused="true" text="${payload}" bounds="[0,70][400,150]"/>` +
+    `<node package="com.example.app" class="android.widget.TextView" focused="false" text="${payload}" bounds="[0,160][400,220]"/>` +
+    `<node package="com.example.app" class="android.widget.TextView" focused="false" text="" content-desc="${payload}" bounds="[0,230][400,290]"/>` +
+    '<node package="com.example.app" class="android.widget.Button" focused="false" text="Submit" bounds="[0,370][200,440]"/>' +
+    '</node>' +
+    '</hierarchy>';
+  const pureBridge = {
+    resolveActiveSerial: async () => 's4-pure',
+    invalidateHierarchyCache: () => {},
+    executeShell: mockLegacyShell,
+    dumpUiHierarchy: async () => pureS4Xml,
+  } as unknown as AdbBridge;
+  const directRes = await new TouchEngine(pureBridge).inputText(payload, {
+    dismissKeyboard: false,
+    packageName: 'com.example.app',
+  });
+  const serialized = JSON.stringify(directRes);
+  assert.equal(serialized.includes(payload), false, 'serialized TouchEngine result must not contain injected payload');
+  assert.equal(serialized.includes(nfdPayload), false, 'serialized TouchEngine result must not contain NFD payload');
+  assert.equal(directRes.verificationSnapshot?.xml.includes('Account Header'), true);
+  assert.equal(directRes.verificationSnapshot?.xml.includes('Submit'), true);
+
+  // 3. XML entities (&amp;, &lt;, decimal, hex) and hyphenated attribute anchoring
+  const entityRaw = 'a & b < \u09AC\n2';
+  const entityXml =
+    '<hierarchy>' +
+    '<node package="com.example.app" class="android.widget.TextView" focused="false" text="a &amp; b &lt; &#2476;&#10;2" hint-text="a &amp; b &lt; &#2476;&#10;2" bounds="[0,0][200,60]"/>' +
+    '<node package="com.example.app" class="android.widget.TextView" focused="false" text="a &amp; b &lt; &#x9AC;&#10;2" bounds="[0,60][200,120]"/>' +
+    '</hierarchy>';
+  const entityRedacted = UiNodeFinder.redactInputFieldText(entityXml, '[REDACTED]', [entityRaw]);
+  assert.equal((entityRedacted.match(/ text="\[REDACTED\]"/g) ?? []).length, 2, 'both escaped TextView variants must be redacted');
+  assert.equal(entityRedacted.includes('hint-text="a &amp; b &lt; &#2476;&#10;2"'), true, 'hyphenated hint-text must not be mis-matched by text=');
+
+  // 4. Unicode NFC/NFD canonical equivalence (including Bengali nukta composition)
+  const nfcBengali = '\u09A1\u09BC'; // ড + ় -> NFC U+09DC (ড়)
+  const nfdBengali = nfcBengali.normalize('NFD');
+  const unicodeXml =
+    '<hierarchy>' +
+    `<node package="com.example.app" class="android.widget.TextView" focused="false" text="${nfdBengali}" bounds="[0,0][100,50]"/>` +
+    `<node package="com.example.app" class="android.widget.TextView" focused="false" text="" content-desc="${nfcBengali.normalize('NFC')}" bounds="[0,50][100,100]"/>` +
+    '</hierarchy>';
+  const unicodeRedacted = UiNodeFinder.redactInputFieldText(unicodeXml, '[REDACTED]', [nfcBengali.normalize('NFC')]);
+  assert.equal(unicodeRedacted.includes(nfdBengali), false, 'NFD Bengali mirror must match NFC target');
+  assert.equal(unicodeRedacted.includes(nfcBengali.normalize('NFC')), false, 'NFC Bengali content-desc mirror must match NFD/NFC target');
+
+  // 5. Empty and whitespace-only values must not redact unrelated nodes
+  const benignXml =
+    '<hierarchy>' +
+    '<node package="com.example.app" class="android.widget.TextView" focused="false" text="   " content-desc="Keep Me" bounds="[0,0][100,50]"/>' +
+    '<node package="com.example.app" class="android.widget.TextView" focused="false" text="Visible" bounds="[0,50][100,100]"/>' +
+    '</hierarchy>';
+  assert.equal(UiNodeFinder.redactInputFieldText(benignXml, '[REDACTED]', ['', '   ', '\t\n']), benignXml);
+
+  // 8. Settle-comparison consistency: zero spurious transitions & single confirming read
+  {
+    const settleBridge = new AdbBridge();
+    let reads = 0;
+    settleBridge.dumpUiHierarchy = async () => {
+      reads++;
+      return pureS4Xml;
+    };
+    const unchangedSettled = await settleBridge.waitForScreenSettled(
+      's4-pure',
+      pureS4Xml,
+      500,
+      directRes.verificationSnapshot,
+      [payload]
+    );
+    assert.equal(unchangedSettled.settled, true);
+    assert.equal(unchangedSettled.transitionOccurred, false, 'consistent exact-value redaction must not report a spurious transition');
+    assert.equal(unchangedSettled.settleEvidence, 'BASELINE_MATCHED_IMMEDIATELY');
+    assert.equal(reads, 1);
+
+    reads = 0;
+    const emptyBaseline =
+      '<hierarchy>' +
+      '<node package="com.example.app" class="android.widget.TextView" focused="false" text="Account Header" bounds="[0,0][400,60]"/>' +
+      '<node package="com.example.app" class="android.widget.EditText" focused="true" text="" bounds="[0,70][400,150]"/>' +
+      '<node package="com.example.app" class="android.widget.TextView" focused="false" text="" bounds="[0,160][400,220]"/>' +
+      '<node package="com.example.app" class="android.widget.TextView" focused="false" text="" content-desc="" bounds="[0,230][400,290]"/>' +
+      '<node package="com.example.app" class="android.widget.Button" focused="false" text="Submit" bounds="[0,370][200,440]"/>' +
+      '</hierarchy>';
+    const changedSettled = await settleBridge.waitForScreenSettled(
+      's4-pure',
+      emptyBaseline,
+      500,
+      directRes.verificationSnapshot,
+      [payload]
+    );
+    assert.equal(changedSettled.settled, true);
+    assert.equal(changedSettled.transitionOccurred, true);
+    assert.equal(changedSettled.settleEvidence, 'CONSECUTIVE_DUMPS_AGREED');
+    assert.equal(reads, 1, 'mirrored TextView screen must converge in 1 confirming read');
+  }
+
+  // 9. Clean-room routing path receives equivalent snapshot redaction & production invariants stay locked
+  assert.equal(ClipboardHelper.isCleanRoomTargetActive(), false, 'production target must remain legacyEmbedded');
+  await assert.rejects(
+    new TouchEngine(pureBridge).inputText(payload, { serial: 's4-pure', useCleanRoomClipboard: true, verifyDelivery: false }),
+    (err: unknown) => err instanceof TextInputError && err.code === 'CLIPBOARD_HELPER_FAILED'
+  );
+});
+
+test('Gate 5 S4: isolated clean-room TouchEngine applies equivalent mirror TextView snapshot redaction', async () => {
+  const payload = 'Gate5-বাংলা-cr';
+  const expectedSha = 'a421045dd0a8ab2e13f11eb6c31c4bff066e2add5d49b4b25594acbbd41cd231';
+  const mirrorXml =
+    '<hierarchy>' +
+    '<node package="com.example.app" class="android.widget.FrameLayout" bounds="[0,0][1080,1920]">' +
+    '<node package="com.example.app" class="android.widget.TextView" focused="false" text="Account Header" bounds="[0,0][400,60]"/>' +
+    `<node package="com.example.app" class="android.widget.EditText" focused="true" text="${payload}" bounds="[0,70][400,150]"/>` +
+    `<node package="com.example.app" class="android.widget.TextView" focused="false" text="${payload}" bounds="[0,160][400,220]"/>` +
+    '<node package="com.example.app" class="android.widget.Button" focused="false" text="Submit" bounds="[0,370][200,440]"/>' +
+    '</node>' +
+    '</hierarchy>';
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-s4-cr-'));
+  try {
+    const srcTouch = path.resolve(import.meta.dirname, '../touch');
+    const srcDevice = path.resolve(import.meta.dirname, '../device');
+    const srcTypes = path.resolve(import.meta.dirname, '../types');
+    const adbBridgeUrl = pathToFileURL(path.join(srcDevice, 'adb-bridge.ts')).href;
+    const dexDeployerUrl = pathToFileURL(path.join(srcTouch, 'dex-deployer.ts')).href;
+    const cleanRoomDexUrl = pathToFileURL(path.join(srcTouch, 'clean-room-clip-dex.ts')).href;
+    const gestureMathUrl = pathToFileURL(path.join(srcTouch, 'gesture-math.ts')).href;
+    const inputSanitizerUrl = pathToFileURL(path.join(srcTouch, 'input-sanitizer.ts')).href;
+    const pinchHelperUrl = pathToFileURL(path.join(srcTouch, 'pinch-helper.ts')).href;
+    const uiNodeFinderUrl = pathToFileURL(path.join(srcTouch, 'ui-node-finder.ts')).href;
+    const deviceTypesUrl = pathToFileURL(path.join(srcTypes, 'device.ts')).href;
+    const gestureTypesUrl = pathToFileURL(path.join(srcTypes, 'gesture.ts')).href;
+
+    const rawClip = fs.readFileSync(path.join(srcTouch, 'clipboard-helper.ts'), 'utf8')
+      .replace("const ACTIVE_CLIP_TARGET: 'legacyEmbedded' | 'cleanRoom' = 'legacyEmbedded';", "const ACTIVE_CLIP_TARGET: 'legacyEmbedded' | 'cleanRoom' = 'cleanRoom';")
+      .replace('const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([]);', `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze(['${expectedSha}']);`)
+      .replace("'../device/adb-bridge.js'", JSON.stringify(adbBridgeUrl))
+      .replace("'./dex-deployer.js'", JSON.stringify(dexDeployerUrl))
+      .replace("'./clean-room-clip-dex.js'", JSON.stringify(cleanRoomDexUrl));
+    const clipPath = path.join(tempDir, 'clipboard-helper.ts');
+    fs.writeFileSync(clipPath, rawClip, 'utf8');
+    const clipUrl = pathToFileURL(clipPath).href;
+
+    const rawEngine = fs.readFileSync(path.join(srcTouch, 'touch-engine.ts'), 'utf8')
+      .replace("'../device/adb-bridge.js'", JSON.stringify(adbBridgeUrl))
+      .replace("'../types/device.js'", JSON.stringify(deviceTypesUrl))
+      .replace("'../types/gesture.js'", JSON.stringify(gestureTypesUrl))
+      .replace("'./gesture-math.js'", JSON.stringify(gestureMathUrl))
+      .replace("'./input-sanitizer.js'", JSON.stringify(inputSanitizerUrl))
+      .replace("'./clipboard-helper.js'", JSON.stringify(clipUrl))
+      .replace("'./pinch-helper.js'", JSON.stringify(pinchHelperUrl))
+      .replace("'./ui-node-finder.js'", JSON.stringify(uiNodeFinderUrl));
+    const enginePath = path.join(tempDir, 'touch-engine.ts');
+    fs.writeFileSync(enginePath, rawEngine, 'utf8');
+
+    const { TouchEngine: CleanRoomTouchEngine } = (await import(pathToFileURL(enginePath).href)) as typeof import('../touch/touch-engine.js');
+    const { ClipboardHelper: CleanRoomClip } = (await import(clipUrl)) as typeof import('../touch/clipboard-helper.js');
+
+    const mockBridge = {
+      resolveActiveSerial: async () => 's4-cr-serial',
+      invalidateHierarchyCache: () => {},
+      dumpUiHierarchy: async () => mirrorXml,
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd.startsWith('sha256sum ')) return `${expectedSha}  ${cmd.split(/\s+/)[1]}\n`;
+        return '';
+      },
+      executeShellWithStdinResult: async (_s: string, cmd: string) => {
+        if (cmd.includes('devgen.DevGenClip set ')) return { stdout: 'DEVGEN_CLIP_OK\n', stderr: '', exitCode: 0 };
+        if (cmd.includes('devgen.DevGenClip clear ')) return { stdout: 'DEVGEN_CLIP_CLEAR_OK\n', stderr: '', exitCode: 0 };
+        throw new Error(`unexpected cmd: ${cmd}`);
+      },
+    } as unknown as AdbBridge;
+
+    assert.equal(CleanRoomClip.isCleanRoomTargetActive(), true);
+    const res = await new CleanRoomTouchEngine(mockBridge).inputText(payload, {
+      dismissKeyboard: false,
+      packageName: 'com.example.app',
+      verifyDelivery: true,
+      clearClipboardAfterPaste: true,
+    });
+    CleanRoomClip.clearDeploymentCache();
+    assert.equal(res.pasteVerification, 'VERIFIED_EXACT');
+    assert.equal(res.clipboardCleanup, 'CLEARED');
+    assert.equal(JSON.stringify(res).includes(payload), false, 'clean-room serialized result must not contain payload');
+    assert.equal(res.verificationSnapshot?.xml.includes('Account Header'), true);
+    assert.equal(res.verificationSnapshot?.xml.includes('Submit'), true);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});

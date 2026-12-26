@@ -515,6 +515,7 @@ export async function handleTouchTool(
             const evidence = await collectContactEvidence(ctx, serial, targetPackage, {
               baselineXml: baselineSource?.xml,
               initialSnapshot: dismissKeyboard ? undefined : result.verificationSnapshot,
+              redactValues: dismissKeyboard ? undefined : [text],
               settle: shouldSettle,
               settleTimeoutMs,
               healthCheckWhenSkipped: false,

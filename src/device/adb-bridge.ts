@@ -1139,7 +1139,8 @@ export class AdbBridge {
     serial: string,
     initialXml?: string,
     maxWaitMs: number = 1500,
-    initialSnapshot?: HierarchySnapshot
+    initialSnapshot?: HierarchySnapshot,
+    redactValues?: readonly string[]
   ): Promise<{
     settledXml: string;
     settleLatencyMs: number;
@@ -1159,7 +1160,7 @@ export class AdbBridge {
       initialSnapshot.xml.includes('<hierarchy') ? initialSnapshot : undefined;
     const useRedactedCompare = reusableSnapshot?.redacted === true;
     const normalizeForCompare = (xml: string): string =>
-      useRedactedCompare ? UiNodeFinder.redactInputFieldText(xml) : xml;
+      useRedactedCompare ? UiNodeFinder.redactInputFieldText(xml, undefined, redactValues) : xml;
     const baseline = reusableSnapshot ? { xml: reusableSnapshot.xml, capturedAt: reusableSnapshot.timestamp }
       : initialXml ? { xml: initialXml, capturedAt: undefined } : await this.readHierarchyObservation(serial, true);
     let prevXml = baseline.xml;
@@ -1233,7 +1234,13 @@ export class AdbBridge {
    */
   async readScreenContext(
     serial: string,
-    options: { settle?: boolean; changedSince?: string; initialSnapshot?: HierarchySnapshot; maxWaitMs?: number } = {}
+    options: {
+      settle?: boolean;
+      changedSince?: string;
+      initialSnapshot?: HierarchySnapshot;
+      redactValues?: readonly string[];
+      maxWaitMs?: number;
+    } = {}
   ): Promise<ScreenContext> {
     const first = await this.acquireScreenContext(serial, options);
     if (first.consistent) {
@@ -1261,19 +1268,32 @@ export class AdbBridge {
     return this.acquireScreenContext(serial, {
       ...options,
       initialSnapshot: undefined,
+      redactValues: undefined,
       settle: first.settled ? false : options.settle,
     });
   }
 
   private async acquireScreenContext(
     serial: string,
-    options: { settle?: boolean; changedSince?: string; initialSnapshot?: HierarchySnapshot; maxWaitMs?: number }
+    options: {
+      settle?: boolean;
+      changedSince?: string;
+      initialSnapshot?: HierarchySnapshot;
+      redactValues?: readonly string[];
+      maxWaitMs?: number;
+    }
   ): Promise<ScreenContext> {
     // The caller's baseline is where the watch starts and what its change flag is measured against, so a
     // post-contact read can ask "did this contact change the screen?" without paying for a dump to ask it.
     const settleBudget = options.maxWaitMs ?? SCREEN_SETTLE_BUDGET_MS;
     const settling = options.settle
-      ? await this.waitForScreenSettled(serial, options.changedSince, settleBudget, options.initialSnapshot)
+      ? await this.waitForScreenSettled(
+          serial,
+          options.changedSince,
+          settleBudget,
+          options.initialSnapshot,
+          options.redactValues
+        )
       : undefined;
 
     let xml: string;

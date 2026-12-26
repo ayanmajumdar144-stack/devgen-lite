@@ -885,7 +885,7 @@ export class TouchEngine {
             if (xml.includes('<hierarchy')) {
               verificationSnapshot = {
                 serial: activeSerial,
-                xml: UiNodeFinder.redactInputFieldText(xml),
+                xml: UiNodeFinder.redactInputFieldText(xml, undefined, [normalizedText]),
                 timestamp: Date.now(),
                 redacted: true,
               };

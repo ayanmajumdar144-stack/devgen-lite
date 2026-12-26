@@ -69,6 +69,7 @@ export interface ServerContext {
     options?: {
       baselineXml?: string;
       initialSnapshot?: HierarchySnapshot;
+      redactValues?: readonly string[];
       targetPackage?: string;
       settleTimeoutMs?: number;
     }
@@ -210,6 +211,8 @@ interface ContactEvidenceOptions {
   baselineXml?: string;
   /** Snapshot taken before typing, when a dismissed keyboard makes a fresh read the honest baseline. */
   initialSnapshot?: HierarchySnapshot;
+  /** In-memory-only exact injected values to redact during settle comparison; never logged or serialized. */
+  redactValues?: readonly string[];
   /** False skips the post-contact settle watch entirely. */
   settle: boolean;
   /** Optional custom time budget in ms to wait for settling. */
@@ -265,6 +268,7 @@ export async function collectContactEvidence(
     const outcome = await ctx.observeContactOutcome(serial, {
       baselineXml: options.baselineXml,
       initialSnapshot: options.initialSnapshot,
+      redactValues: options.redactValues,
       targetPackage,
       settleTimeoutMs: options.settleTimeoutMs,
     });
