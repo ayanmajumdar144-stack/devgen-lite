@@ -25,7 +25,12 @@ import {
   prepareAdbTextInput,
   escapeLineForAdb,
 } from './input-sanitizer.js';
-import { ClipboardHelper, ClipboardHelperError, type ClipboardClearStatus } from './clipboard-helper.js';
+import {
+  ClipboardHelper,
+  ClipboardHelperError,
+  type CleanRoomDexArtifact,
+  type ClipboardClearStatus,
+} from './clipboard-helper.js';
 import { PinchHelper } from './pinch-helper.js';
 import { UiNodeFinder } from './ui-node-finder.js';
 
@@ -596,9 +601,23 @@ export class TouchEngine {
           : optionsOrSerial ?? {};
     const targetSerial = options.serial ?? legacySerial;
     const dismissKeyboard = options.dismissKeyboard === true;
-    const activeSerial = await this.ensureSerial(targetSerial);
 
     const { lines, normalizedText, requiresClipboardPaste } = prepareAdbTextInput(text);
+    const useCleanRoom = requiresClipboardPaste && options.useCleanRoomClipboard === true;
+    const cleanRoomSnapshot: CleanRoomDexArtifact | undefined =
+      useCleanRoom && options.cleanRoomDex
+        ? {
+            base64: options.cleanRoomDex.base64,
+            expectedSha256: options.cleanRoomDex.expectedSha256,
+          }
+        : undefined;
+
+    if (useCleanRoom) {
+      // Preflight validation runs strictly before ensureSerial() or any ADB/cache interaction.
+      ClipboardHelper.validateCleanRoomArtifact(cleanRoomSnapshot);
+    }
+
+    const activeSerial = await this.ensureSerial(targetSerial);
 
     this.bridge.invalidateHierarchyCache(activeSerial);
 
@@ -608,12 +627,17 @@ export class TouchEngine {
     if (requiresClipboardPaste) {
       // Inject Unicode / multilingual text via devgen-lite-clip.dex clipboard helper
       // and paste using KEYCODE_PASTE (279) to keep soft keyboard open and active.
-      const useCleanRoom = options.useCleanRoomClipboard === true;
       const nonce = useCleanRoom ? ClipboardHelper.generateNonce() : undefined;
       let setOk = false;
       try {
         setOk = nonce
-          ? await ClipboardHelper.setClipboardWithStdin(this.bridge, normalizedText, activeSerial, nonce)
+          ? await ClipboardHelper.setClipboardWithStdin(
+              this.bridge,
+              normalizedText,
+              activeSerial,
+              nonce,
+              cleanRoomSnapshot
+            )
           : await ClipboardHelper.setClipboard(this.bridge, normalizedText, activeSerial);
       } catch (err) {
         if (err instanceof ClipboardHelperError) {
@@ -633,7 +657,12 @@ export class TouchEngine {
           if (shouldClear && nonce) {
             let failureCleanup: ClipboardClearStatus;
             try {
-              failureCleanup = await ClipboardHelper.clearClipboard(this.bridge, activeSerial, nonce);
+              failureCleanup = await ClipboardHelper.clearClipboard(
+                this.bridge,
+                activeSerial,
+                nonce,
+                cleanRoomSnapshot
+              );
             } catch {
               failureCleanup = 'FAILED';
             }
@@ -650,7 +679,12 @@ export class TouchEngine {
             await new Promise((r) => setTimeout(r, clampedDelay));
           }
           try {
-            clipboardCleanup = await ClipboardHelper.clearClipboard(this.bridge, activeSerial, nonce);
+            clipboardCleanup = await ClipboardHelper.clearClipboard(
+              this.bridge,
+              activeSerial,
+              nonce,
+              cleanRoomSnapshot
+            );
           } catch {
             clipboardCleanup = 'FAILED';
           }

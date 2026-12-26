@@ -1,4 +1,5 @@
 import type { HierarchySnapshot } from './device.js';
+import type { CleanRoomDexArtifact } from '../touch/clipboard-helper.js';
 
 type TouchAction = 'tap' | 'press' | 'swipe' | 'flick' | 'type' | 'curved_swipe' | 'pinch';
 
@@ -38,9 +39,11 @@ export interface TextInputOptions {
   verifyDelivery?: boolean;
   /**
    * Enables the clean-room DevGenClip stdin + nonce-guarded cleanup protocol.
-   * Remains false until the clean-room DEX binary passes CI reproducibility and emulator verification.
+   * Remains false until a trusted clean-room DEX binary is promoted after CI and emulator verification.
    */
   useCleanRoomClipboard?: boolean;
+  /** Optional clean-room DEX artifact candidate validated against the immutable trusted allowlist. */
+  cleanRoomDex?: CleanRoomDexArtifact;
   /** Whether to attempt nonce-guarded clipboard cleanup after paste when clean-room protocol is enabled (default: true). */
   clearClipboardAfterPaste?: boolean;
   /** Bounded settle delay in ms before invoking nonce-guarded clipboard cleanup (0-5000, default: 350). */
