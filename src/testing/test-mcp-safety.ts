@@ -11,7 +11,13 @@ import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { AdbBridge } from '../device/adb-bridge.js';
+import {
+  AdbBridge,
+  SHELL_V2_UNAVAILABLE_MESSAGE,
+  buildShellV2StdinArgs,
+  executeShellV2Process,
+  parseShellV2Feature,
+} from '../device/adb-bridge.js';
 import { DevGenLiteMcpServer } from '../mcp/server.js';
 import { assertTestRequestAllowed, OBSERVATION_TOOLS } from './mcp-test-policy.js';
 import { INTERACTION_SMOKE_REQUESTS, OBSERVATION_SMOKE_REQUESTS } from './mcp-smoke-plan.js';
@@ -2795,7 +2801,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         adbCalls++;
         throw new Error('ADB must not be called');
       },
-      executeShellWithStdin: async () => {
+      executeShellWithStdinResult: async () => {
         adbCalls++;
         throw new Error('ADB stdin must not be called');
       },
@@ -2847,8 +2853,8 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         asciiCommands.push(cmd);
         return '';
       },
-      executeShellWithStdin: async () => {
-        throw new Error('ASCII path must not invoke exec-in');
+      executeShellWithStdinResult: async () => {
+        throw new Error('ASCII path must not invoke shell -T stdin');
       },
     } as unknown as AdbBridge;
     const asciiRes = await new TouchEngine(asciiBridge).inputText('hello', {
@@ -2923,10 +2929,10 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         }
         return '';
       },
-      executeShellWithStdin: async (_s: string, cmd: string, stdinData: Buffer | string) => {
+      executeShellWithStdinResult: async (_s: string, cmd: string, stdinData: Buffer | string) => {
         seenStdinCmds.push(cmd);
         lastStdin = typeof stdinData === 'string' ? stdinData : stdinData.toString('utf8');
-        return 'DEVGEN_CLIP_OK';
+        return { stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 };
       },
     } as unknown as AdbBridge;
 
@@ -2968,7 +2974,11 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd === `sha256sum ${pathV1} 2>/dev/null`) return `${dexV1.expectedSha256}  ${pathV1}`;
         return '';
       },
-      executeShellWithStdin: async () => 'DEVGEN_CLIP_ERR:INVALID_BASE64\nDEVGEN_CLIP_OK',
+      executeShellWithStdinResult: async () => ({
+        stdout: 'DEVGEN_CLIP_ERR:INVALID_BASE64\nDEVGEN_CLIP_OK',
+        stderr: '',
+        exitCode: 2,
+      }),
     } as unknown as AdbBridge;
     await assert.rejects(
       testMod.ClipboardHelper.setClipboardWithStdin(mixedBridge, `বাংলা ${SENTINEL}`, 'phase2-mixed-err', nonceA, dexV1),
@@ -2999,9 +3009,9 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd.includes(`> ${pathV2}`)) { present.add(pathV2); return ''; }
         return '';
       },
-      executeShellWithStdin: async (_s: string, cmd: string) => {
+      executeShellWithStdinResult: async (_s: string, cmd: string) => {
         invocations.push(cmd);
-        return 'DEVGEN_CLIP_OK';
+        return { stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 };
       },
     } as unknown as AdbBridge;
 
@@ -3032,7 +3042,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd.includes('base64 -d')) { uploadCalled = true; return ''; }
         return '';
       },
-      executeShellWithStdin: async () => { appProcessCalled = true; return 'DEVGEN_CLIP_OK'; },
+      executeShellWithStdinResult: async () => { appProcessCalled = true; return { stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 }; },
     } as unknown as AdbBridge;
 
     await assert.rejects(
@@ -3058,7 +3068,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd === `rm -f ${pathV2}`) { removed = true; return ''; }
         return '';
       },
-      executeShellWithStdin: async () => { invoked = true; return 'DEVGEN_CLIP_OK'; },
+      executeShellWithStdinResult: async () => { invoked = true; return { stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 }; },
     } as unknown as AdbBridge;
 
     await assert.rejects(
@@ -3145,12 +3155,12 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd === `sha256sum ${pathV2} 2>/dev/null`) { v2Probes++; return `${dexV2.expectedSha256}  ${pathV2}`; }
         return '';
       },
-      executeShellWithStdin: async (_s: string, cmd: string) => {
+      executeShellWithStdinResult: async (_s: string, cmd: string) => {
         if (failV1Next && cmd.includes(pathV1)) {
           failV1Next = false;
-          return 'java.lang.ClassNotFoundException: devgen.DevGenClip';
+          return { stdout: 'java.lang.ClassNotFoundException: devgen.DevGenClip', stderr: '', exitCode: 1 };
         }
-        return 'DEVGEN_CLIP_OK';
+        return { stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 };
       },
     } as unknown as AdbBridge;
 
@@ -3185,7 +3195,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
       resolveActiveSerial: async () => serial,
       invalidateHierarchyCache: () => {},
       executeShell: async () => '',
-      executeShellWithStdin: async () => 'DEVGEN_CLIP_OK',
+      executeShellWithStdinResult: async () => ({ stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 }),
     } as unknown as AdbBridge;
     const origValidate = ClipboardHelper.validateCleanRoomArtifact;
     const origSetStdin = ClipboardHelper.setClipboardWithStdin;
@@ -3297,6 +3307,8 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
   {
     const stubBridge = new AdbBridge({ adbPath: process.execPath, defaultTimeoutMs: 2000 });
     const fakeSerial = 'phase2-node-stub';
+    // Stub only the features capability probe so executeShellWithStdin reaches the real subprocess path
+    stubBridge.exec = async () => 'stat_v2\nshell_v2\n';
     await assert.rejects(
       stubBridge.executeShellWithStdin(fakeSerial, 'unused-cmd', Buffer.from(`secret-${SENTINEL}`), 2000, true),
       (err: unknown) => {
@@ -3306,6 +3318,77 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         assert.equal(err.message.includes(fakeSerial), false);
         return true;
       }
+    );
+  }
+
+  // 11b. Non-zero exit structured error parsing, missing success token, stderr marker, and shell_v2 unavailability
+  {
+    const serial = 'phase5b-structured-serial';
+    const cases: Array<{
+      result: { stdout: string; stderr: string; exitCode: number | null };
+      expectedCode: string;
+      check?: (err: Error) => boolean;
+    }> = [
+      { result: { stdout: 'DEVGEN_CLIP_ERR:INVALID_BASE64\n', stderr: `raw-${SENTINEL}`, exitCode: 2 }, expectedCode: 'INVALID_BASE64' },
+      { result: { stdout: 'DEVGEN_CLIP_ERR:PAYLOAD_TOO_LARGE\n', stderr: '', exitCode: 2 }, expectedCode: 'PAYLOAD_TOO_LARGE' },
+      { result: { stdout: 'DEVGEN_CLIP_ERR:UNSUPPORTED_SET_SIGNATURE\n', stderr: '', exitCode: 3 }, expectedCode: 'UNSUPPORTED_SET_SIGNATURE' },
+      { result: { stdout: 'DEVGEN_CLIP_ERR:SERVICE_UNAVAILABLE\n', stderr: '', exitCode: 4 }, expectedCode: 'SERVICE_UNAVAILABLE' },
+      { result: { stdout: 'DEVGEN_CLIP_ERR:INVOKE_FAILED:SecurityException\n', stderr: '', exitCode: 5 }, expectedCode: 'INVOKE_FAILED' },
+      {
+        result: { stdout: '', stderr: `unrecognized-${SENTINEL}`, exitCode: 1 },
+        expectedCode: 'HELPER_EXECUTION_FAILED',
+        check: (err) => err.message === 'ADB command failed [sensitive payload omitted] (code 1)' && !err.message.includes(SENTINEL),
+      },
+      {
+        result: { stdout: 'DEVGEN_CLIP_OK', stderr: `java.lang.SecurityException: ${SENTINEL}`, exitCode: 0 },
+        expectedCode: 'HELPER_REPORTED_ERROR',
+        check: (err) => !err.message.includes(SENTINEL),
+      },
+    ];
+    for (const tc of cases) {
+      const errBridge = {
+        executeShell: async (_s: string, cmd: string) => {
+          if (cmd === `sha256sum ${pathV1} 2>/dev/null`) return `${dexV1.expectedSha256}  ${pathV1}`;
+          return '';
+        },
+        executeShellWithStdinResult: async () => tc.result,
+      } as unknown as AdbBridge;
+      await assert.rejects(
+        testMod.ClipboardHelper.setClipboardWithStdin(errBridge, `বাংলা ${SENTINEL}`, `${serial}-${tc.expectedCode}`, nonceA, dexV1),
+        (err: unknown) =>
+          isModError(err, tc.expectedCode) &&
+          err instanceof Error &&
+          !err.message.includes(SENTINEL) &&
+          (tc.check ? tc.check(err) : true)
+      );
+    }
+
+    // exitCode 0 with missing DEVGEN_CLIP_OK returns false (never assumes success)
+    const missingTokenBridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === `sha256sum ${pathV1} 2>/dev/null`) return `${dexV1.expectedSha256}  ${pathV1}`;
+        return '';
+      },
+      executeShellWithStdinResult: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
+    } as unknown as AdbBridge;
+    assert.equal(
+      await testMod.ClipboardHelper.setClipboardWithStdin(missingTokenBridge, 'বাংলা', 'phase5b-missing-ok', nonceA, dexV1),
+      false
+    );
+
+    // shell_v2 unavailable fails closed with clean content-free message
+    const noV2Bridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === `sha256sum ${pathV1} 2>/dev/null`) return `${dexV1.expectedSha256}  ${pathV1}`;
+        return '';
+      },
+      executeShellWithStdinResult: async () => {
+        throw new Error(SHELL_V2_UNAVAILABLE_MESSAGE);
+      },
+    } as unknown as AdbBridge;
+    await assert.rejects(
+      testMod.ClipboardHelper.setClipboardWithStdin(noV2Bridge, `বাংলা ${SENTINEL}`, 'phase5b-no-v2', nonceA, dexV1),
+      (err: unknown) => isModError(err, 'HELPER_EXECUTION_FAILED') && err instanceof Error && err.message === SHELL_V2_UNAVAILABLE_MESSAGE
     );
   }
 
@@ -3326,4 +3409,126 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
     );
   }
 });
+
+test('Phase 5B: ADB shell_v2 capability gate, shell -T args, binary stdin/EOF, stream separation, EPIPE, timeout, and overflow', async () => {
+  const sentinel = 'PHASE5B_SECRET_SENTINEL_9f3c';
+
+  // 1. Exact shell_v2 capability token parsing
+  assert.equal(parseShellV2Feature('shell_v2'), true);
+  assert.equal(parseShellV2Feature('stat_v2\nshell_v2\ncmd\n'), true);
+  assert.equal(parseShellV2Feature('stat_v2,shell_v2,cmd'), true);
+  assert.equal(parseShellV2Feature('stat_v2 cmd abb'), false);
+  assert.equal(parseShellV2Feature('not_shell_v2'), false);
+  assert.equal(parseShellV2Feature('shell_v2_beta'), false);
+  assert.equal(parseShellV2Feature(''), false);
+
+  // 2. Argument construction uses `shell -T` (never `exec-in` or `-x`)
+  const args = buildShellV2StdinArgs('SER-123', 'CLASSPATH=/data/local/tmp/x.dex app_process /data/local/tmp devgen.DevGenClip set abc');
+  assert.deepEqual(args, [
+    '-s',
+    'SER-123',
+    'shell',
+    '-T',
+    'CLASSPATH=/data/local/tmp/x.dex app_process /data/local/tmp devgen.DevGenClip set abc',
+  ]);
+  assert.equal(args.includes('exec-in'), false);
+  assert.equal(args.includes('-x'), false);
+
+  // 3. Capability caching & fail-closed behavior without spawning
+  {
+    let featureCalls = 0;
+    const bridge = new AdbBridge({ adbPath: '/nonexistent-adb-binary', defaultTimeoutMs: 1000 });
+    bridge.exec = async (execArgs: string[]) => {
+      featureCalls++;
+      assert.deepEqual(execArgs, ['-s', 'serial-no-v2', 'features']);
+      return 'stat_v2\ncmd\n';
+    };
+    assert.equal(await bridge.supportsShellV2('serial-no-v2'), false);
+    assert.equal(await bridge.supportsShellV2('serial-no-v2'), false);
+    assert.equal(featureCalls, 1, 'shell_v2 result should be cached per serial');
+
+    await assert.rejects(
+      bridge.executeShellWithStdinResult('serial-no-v2', `cmd-${sentinel}`, `payload-${sentinel}`, 1000, true),
+      (err: unknown) => err instanceof Error && err.message === SHELL_V2_UNAVAILABLE_MESSAGE && !err.message.includes(sentinel)
+    );
+
+    // Transient feature probe error is not cached as false
+    let probeAttempt = 0;
+    const transientBridge = new AdbBridge({ adbPath: '/nonexistent-adb-binary', defaultTimeoutMs: 1000 });
+    transientBridge.exec = async () => {
+      probeAttempt++;
+      if (probeAttempt === 1) throw new Error('temporary transport glitch');
+      return 'shell_v2\n';
+    };
+    await assert.rejects(transientBridge.supportsShellV2('serial-flaky'), /temporary transport glitch/);
+    assert.equal(await transientBridge.supportsShellV2('serial-flaky'), true);
+    assert.equal(probeAttempt, 2);
+  }
+
+  // 4. Binary-safe stdin, explicit EOF, separate stdout/stderr, and non-zero exit preservation
+  {
+    const binaryPayload = Buffer.from([0x00, 0x01, 0x0d, 0x0a, 0x7f, 0xfe, 0xff]);
+    const script = [
+      'const chunks = [];',
+      'process.stdin.on("data", (c) => chunks.push(c));',
+      'process.stdin.on("end", () => {',
+      '  const buf = Buffer.concat(chunks);',
+      '  process.stdout.write(buf.toString("hex") + "\\nDEVGEN_CLIP_ERR:INVALID_BASE64\\n");',
+      '  process.stderr.write("STDERR_CHANNEL_ONLY\\n");',
+      '  process.exit(2);',
+      '});',
+    ].join('');
+    const result = await executeShellV2Process(process.execPath, ['-e', script], binaryPayload, {
+      timeoutMs: 3000,
+      sensitive: true,
+    });
+    assert.equal(result.exitCode, 2);
+    assert.equal(result.stdout, `${binaryPayload.toString('hex')}\nDEVGEN_CLIP_ERR:INVALID_BASE64`);
+    assert.equal(result.stderr, 'STDERR_CHANNEL_ONLY');
+  }
+
+  // 5. EPIPE resilience when child exits immediately before consuming large stdin
+  {
+    const largePayload = Buffer.alloc(256 * 1024, 0x41);
+    const script = 'process.stdout.write("DEVGEN_CLIP_ERR:INVALID_ARGS\\n"); process.exit(2);';
+    const result = await executeShellV2Process(process.execPath, ['-e', script], largePayload, {
+      timeoutMs: 3000,
+      sensitive: true,
+    });
+    assert.equal(result.exitCode, 2);
+    assert.equal(result.stdout, 'DEVGEN_CLIP_ERR:INVALID_ARGS');
+  }
+
+  // 6. Timeout termination & sensitive redaction
+  {
+    const script = 'setInterval(() => {}, 1000);';
+    await assert.rejects(
+      executeShellV2Process(process.execPath, ['-e', script], `secret-${sentinel}`, {
+        timeoutMs: 200,
+        sensitive: true,
+      }),
+      (err: unknown) =>
+        err instanceof Error &&
+        /^ADB command timed out after 200ms \[sensitive payload omitted\]$/.test(err.message) &&
+        !err.message.includes(sentinel)
+    );
+  }
+
+  // 7. Stdout and stderr overflow enforcement & sensitive redaction
+  for (const streamName of ['stdout', 'stderr'] as const) {
+    const script = `process.${streamName}.write("x".repeat(4096) + "${sentinel}"); setInterval(() => {}, 1000);`;
+    await assert.rejects(
+      executeShellV2Process(process.execPath, ['-e', script], `secret-${sentinel}`, {
+        timeoutMs: 3000,
+        maxBytes: 1024,
+        sensitive: true,
+      }),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message === 'ADB command failed [sensitive payload omitted]' &&
+        !err.message.includes(sentinel)
+    );
+  }
+});
+
 
