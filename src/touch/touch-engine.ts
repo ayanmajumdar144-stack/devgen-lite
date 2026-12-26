@@ -25,7 +25,12 @@ import {
   prepareAdbTextInput,
   escapeLineForAdb,
 } from './input-sanitizer.js';
-import { ClipboardHelper, ClipboardHelperError } from './clipboard-helper.js';
+import {
+  ClipboardHelper,
+  ClipboardHelperError,
+  type CleanRoomDexArtifact,
+  type ClipboardClearStatus,
+} from './clipboard-helper.js';
 import { PinchHelper } from './pinch-helper.js';
 import { UiNodeFinder } from './ui-node-finder.js';
 
@@ -596,20 +601,44 @@ export class TouchEngine {
           : optionsOrSerial ?? {};
     const targetSerial = options.serial ?? legacySerial;
     const dismissKeyboard = options.dismissKeyboard === true;
-    const activeSerial = await this.ensureSerial(targetSerial);
 
     const { lines, normalizedText, requiresClipboardPaste } = prepareAdbTextInput(text);
+    const useCleanRoom = requiresClipboardPaste && options.useCleanRoomClipboard === true;
+    const cleanRoomSnapshot: CleanRoomDexArtifact | undefined =
+      useCleanRoom && options.cleanRoomDex
+        ? {
+            base64: options.cleanRoomDex.base64,
+            expectedSha256: options.cleanRoomDex.expectedSha256,
+          }
+        : undefined;
+
+    if (useCleanRoom) {
+      // Preflight validation runs strictly before ensureSerial() or any ADB/cache interaction.
+      ClipboardHelper.validateCleanRoomArtifact(cleanRoomSnapshot);
+    }
+
+    const activeSerial = await this.ensureSerial(targetSerial);
 
     this.bridge.invalidateHierarchyCache(activeSerial);
 
     let injectedViaClipboard = false;
+    let clipboardCleanup: ClipboardClearStatus | undefined;
 
     if (requiresClipboardPaste) {
       // Inject Unicode / multilingual text via devgen-lite-clip.dex clipboard helper
-      // and paste using KEYCODE_PASTE (279) to keep soft keyboard open and active
+      // and paste using KEYCODE_PASTE (279) to keep soft keyboard open and active.
+      const nonce = useCleanRoom ? ClipboardHelper.generateNonce() : undefined;
       let setOk = false;
       try {
-        setOk = await ClipboardHelper.setClipboard(this.bridge, normalizedText, activeSerial);
+        setOk = nonce
+          ? await ClipboardHelper.setClipboardWithStdin(
+              this.bridge,
+              normalizedText,
+              activeSerial,
+              nonce,
+              cleanRoomSnapshot
+            )
+          : await ClipboardHelper.setClipboard(this.bridge, normalizedText, activeSerial);
       } catch (err) {
         if (err instanceof ClipboardHelperError) {
           throw err;
@@ -620,8 +649,46 @@ export class TouchEngine {
       }
 
       if (setOk) {
-        await this.bridge.executeShell(activeSerial, 'input keyevent 279');
-        injectedViaClipboard = true;
+        const shouldClear = Boolean(nonce) && options.clearClipboardAfterPaste !== false;
+        try {
+          await this.bridge.executeShell(activeSerial, 'input keyevent 279');
+          injectedViaClipboard = true;
+        } catch (pasteErr) {
+          if (shouldClear && nonce) {
+            let failureCleanup: ClipboardClearStatus;
+            try {
+              failureCleanup = await ClipboardHelper.clearClipboard(
+                this.bridge,
+                activeSerial,
+                nonce,
+                cleanRoomSnapshot
+              );
+            } catch {
+              failureCleanup = 'FAILED';
+            }
+            const baseMsg = pasteErr instanceof Error ? pasteErr.message : String(pasteErr);
+            throw new Error(`${baseMsg} [Clipboard cleanup: ${failureCleanup}]`);
+          }
+          throw pasteErr;
+        }
+
+        if (shouldClear && nonce) {
+          const rawDelay = options.clipboardCleanupDelayMs ?? 350;
+          const clampedDelay = Number.isFinite(rawDelay) ? Math.min(5000, Math.max(0, Math.round(rawDelay))) : 350;
+          if (clampedDelay > 0) {
+            await new Promise((r) => setTimeout(r, clampedDelay));
+          }
+          try {
+            clipboardCleanup = await ClipboardHelper.clearClipboard(
+              this.bridge,
+              activeSerial,
+              nonce,
+              cleanRoomSnapshot
+            );
+          } catch {
+            clipboardCleanup = 'FAILED';
+          }
+        }
       } else {
         throw new Error(
           `Failed to inject text via clipboard: devgen-lite-clip helper could not set device clipboard (${normalizedText.length} chars).`
@@ -712,14 +779,16 @@ export class TouchEngine {
 
     const durationMs = Date.now() - start;
     const charLabel = `${normalizedText.length} char${normalizedText.length === 1 ? '' : 's'}`;
+    const cleanupNote = clipboardCleanup ? ` [Clipboard cleanup: ${clipboardCleanup}]` : '';
     const details = injectedViaClipboard
-      ? `Injected Unicode text (${charLabel}) via clipboard paste in ${durationMs}ms (keyboard layout preserved)${verificationNote}`
+      ? `Injected Unicode text (${charLabel}) via clipboard paste in ${durationMs}ms (keyboard layout preserved)${cleanupNote}${verificationNote}`
       : `Typed ${charLabel} in ${durationMs}ms${verificationNote}`;
 
     return {
       success: true,
       action: 'type',
       ...(verificationSnapshot ? { verificationSnapshot } : {}),
+      ...(clipboardCleanup ? { clipboardCleanup } : {}),
       durationMs,
       target: {
         length: normalizedText.length,

@@ -31,7 +31,8 @@
     "test:architecture": "node --test scripts/test-architecture.mjs",
     "test:all": "npm run check:arch && npm run test:context && npm run test:visual && npm run test:protocol",
     "check:arch": "node scripts/check-architecture.mjs && npm run test:architecture",
-    "check:privacy": "node scripts/check-privacy.mjs"
+    "check:privacy": "node scripts/check-privacy.mjs",
+    "verify:dex": "node scripts/verify-dex.mjs"
   },
   "keywords": [
     "mcp",

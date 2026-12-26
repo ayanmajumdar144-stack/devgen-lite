@@ -38,6 +38,8 @@ interface DexDeployment {
   remotePath: string;
   /** Base64 payload of the precompiled DEX. */
   base64: string;
+  /** When true, remote `sha256sum` verification is mandatory and size-only fallback is disabled. */
+  requireSha256?: boolean;
 }
 
 type VerifyResult =
@@ -117,6 +119,15 @@ export class DexDeployer {
           this.markVerified(serial, existingCheck.mode);
           return;
         }
+        if (this.deployment.requireSha256 && existingCheck.reason === 'sha256_unavailable') {
+          this.clearDeploymentCache(serial);
+          const deviceTag = FrictionLogger.pseudonymizeSerial(serial) ?? 'unknown';
+          throw new DexDeploymentError(
+            'DEX_INTEGRITY_FAILED',
+            existingCheck.reason,
+            `DEX deployment integrity verification failed for ${this.deployment.remotePath} on ${deviceTag} (${existingCheck.reason})`
+          );
+        }
 
         // Remove any existing read-only/corrupt file before recreating with chmod 444
         await bridge.executeShell(
@@ -169,13 +180,29 @@ export class DexDeployer {
       shaFailed = true;
     }
 
-    const shaLine = shaOut.trim().split(/\r?\n/)[0]?.trim() ?? '';
-    const shaMatch = SHA256SUM_LINE_REGEX.exec(shaLine);
-    if (shaMatch && shaMatch[2] === this.deployment.remotePath) {
-      if (shaMatch[1].toLowerCase() === this.expectedSha256) {
-        return { ok: true, mode: 'sha256' };
+    if (this.deployment.requireSha256) {
+      const nonEmptyLines = shaOut
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      if (nonEmptyLines.length === 1) {
+        const shaMatch = SHA256SUM_LINE_REGEX.exec(nonEmptyLines[0]);
+        if (shaMatch && shaMatch[2] === this.deployment.remotePath) {
+          if (shaMatch[1].toLowerCase() === this.expectedSha256) {
+            return { ok: true, mode: 'sha256' };
+          }
+          return { ok: false, mode: 'sha256', reason: 'sha256_mismatch' };
+        }
       }
-      return { ok: false, mode: 'sha256', reason: 'sha256_mismatch' };
+    } else {
+      const shaLine = shaOut.trim().split(/\r?\n/)[0]?.trim() ?? '';
+      const shaMatch = SHA256SUM_LINE_REGEX.exec(shaLine);
+      if (shaMatch && shaMatch[2] === this.deployment.remotePath) {
+        if (shaMatch[1].toLowerCase() === this.expectedSha256) {
+          return { ok: true, mode: 'sha256' };
+        }
+        return { ok: false, mode: 'sha256', reason: 'sha256_mismatch' };
+      }
     }
 
     // Determine whether sha256sum is genuinely unavailable before considering size fallback
@@ -186,6 +213,10 @@ export class DexDeployer {
         mode: 'sha256',
         reason: shaFailed ? 'sha256_command_failed' : 'sha256_missing_or_malformed',
       };
+    }
+
+    if (this.deployment.requireSha256) {
+      return { ok: false, mode: 'sha256', reason: 'sha256_unavailable' };
     }
 
     // 2. Degraded fallback: strict single-integer byte-size check via `wc -c < <path>`

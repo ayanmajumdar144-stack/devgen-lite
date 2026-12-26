@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as util from 'node:util';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
@@ -17,7 +17,14 @@ import { assertTestRequestAllowed, OBSERVATION_TOOLS } from './mcp-test-policy.j
 import { INTERACTION_SMOKE_REQUESTS, OBSERVATION_SMOKE_REQUESTS } from './mcp-smoke-plan.js';
 import { FrictionLogger } from '../mcp/friction-logger.js';
 import { TouchEngine } from '../touch/touch-engine.js';
-import { ClipboardHelper, ClipboardHelperError, MAX_CLIPBOARD_BYTES } from '../touch/clipboard-helper.js';
+import {
+  ClipboardHelper,
+  ClipboardHelperError,
+  MAX_CLIPBOARD_BYTES,
+  MAX_CLEAN_ROOM_CLIP_DEX_BYTES,
+  MAX_CLEAN_ROOM_CLIP_DEX_BASE64_BYTES,
+  type CleanRoomDexArtifact,
+} from '../touch/clipboard-helper.js';
 import { PinchHelper } from '../touch/pinch-helper.js';
 import { InspectHelper } from '../touch/inspect-helper.js';
 import { DexDeployer, DexDeploymentError } from '../touch/dex-deployer.js';
@@ -2665,6 +2672,657 @@ test('Phase 1: exact success tokens, 64 KiB UTF-8 clipboard limit, and typed non
         assert.equal(err.message, 'ADB command timed out after 15000ms [sensitive payload omitted]');
         return true;
       }
+    );
+  }
+});
+
+test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cleanup, and manifest verification', async (t) => {
+  const LEGACY_CLIP_SHA256 = '9e2edecee32ec680b32fc437db083f04a2d450c689eed0d9d629e141b898fe40';
+  const LEGACY_CLIP_REMOTE_PATH = '/data/local/tmp/devgen-lite-clip.dex';
+  const SENTINEL = 'SYNTHETIC_PHASE2_SECRET_731942';
+  const execFileAsync = promisify(execFile);
+  t.after(() => {
+    ClipboardHelper.clearDeploymentCache();
+  });
+
+  const makeSyntheticDex = (tag: string, version = '038', totalBytes = 128): CleanRoomDexArtifact => {
+    const buf = Buffer.alloc(totalBytes, 0x41);
+    Buffer.from(`dex\n${version}\0`, 'ascii').copy(buf, 0);
+    Buffer.from(tag, 'utf8').copy(buf, 8);
+    return {
+      base64: buf.toString('base64'),
+      expectedSha256: crypto.createHash('sha256').update(buf).digest('hex'),
+    };
+  };
+
+  // Test-only loader that evaluates the real clipboard-helper.ts source inside os.tmpdir()
+  // with synthetic allowlist digests, keeping zero test-only exports in shipped production code.
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const clipboardSourcePath = path.join(srcRoot, 'touch', 'clipboard-helper.ts');
+  const adbBridgeUrl = pathToFileURL(path.join(srcRoot, 'device', 'adb-bridge.ts')).href;
+  const dexDeployerUrl = pathToFileURL(path.join(srcRoot, 'touch', 'dex-deployer.ts')).href;
+  const ALLOWLIST_DECL = 'const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([]);';
+  type ClipboardModule = typeof import('../touch/clipboard-helper.js');
+
+  const loadCleanRoomModuleForTest = async (trustedDigests: readonly string[]): Promise<ClipboardModule> => {
+    const raw = fs.readFileSync(clipboardSourcePath, 'utf8');
+    assert.equal(raw.split(ALLOWLIST_DECL).length - 1, 1, 'expected exactly one TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST declaration');
+    assert.equal(raw.split("'../device/adb-bridge.js'").length - 1, 1, 'expected exactly one adb-bridge import');
+    assert.equal(raw.split("'./dex-deployer.js'").length - 1, 1, 'expected exactly one dex-deployer import');
+
+    const patched = raw
+      .replace(ALLOWLIST_DECL, `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze(${JSON.stringify(trustedDigests)});`)
+      .replace("'../device/adb-bridge.js'", JSON.stringify(adbBridgeUrl))
+      .replace("'./dex-deployer.js'", JSON.stringify(dexDeployerUrl));
+
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-clip-test-'));
+    t.after(() => {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    });
+    const tempFile = path.join(tempDir, 'clipboard-helper.ts');
+    fs.writeFileSync(tempFile, patched, 'utf8');
+    return (await import(pathToFileURL(tempFile).href)) as ClipboardModule;
+  };
+
+  const cleanRoomPathOf = (sha256: string) => `/data/local/tmp/devgen-lite-clip-cleanroom-${sha256}.dex`;
+  const dexV1 = makeSyntheticDex('clean-room-v1');
+  const dexV2 = makeSyntheticDex('clean-room-v2');
+  const pathV1 = cleanRoomPathOf(dexV1.expectedSha256);
+  const pathV2 = cleanRoomPathOf(dexV2.expectedSha256);
+  assert.equal(path.posix.basename(pathV1).length, 95);
+  assert.equal(pathV1.length, 111);
+  assert.notEqual(dexV1.expectedSha256, dexV2.expectedSha256);
+
+  const testMod = await loadCleanRoomModuleForTest([dexV1.expectedSha256, dexV2.expectedSha256]);
+  t.after(() => {
+    testMod.ClipboardHelper.clearDeploymentCache();
+  });
+  const isModError = (err: unknown, code: string) =>
+    err instanceof testMod.ClipboardHelperError && err.code === code;
+
+  // 1. Nonce format & uniqueness
+  const nonceA = ClipboardHelper.generateNonce();
+  const nonceB = ClipboardHelper.generateNonce();
+  assert.match(nonceA, /^[0-9a-f]{32}$/);
+  assert.notEqual(nonceA, nonceB);
+  assert.equal(ClipboardHelper.isValidNonce(nonceA), true);
+  for (const badNonce of ['', 'abc', nonceA.toUpperCase(), `${nonceA}0`, 'g'.repeat(32)]) {
+    assert.equal(ClipboardHelper.isValidNonce(badNonce), false, badNonce);
+  }
+
+  // 2. Every structured clean-room error token maps to its exact typed error code without leaking content
+  const tokenCases: Array<[string, string]> = [
+    ['DEVGEN_CLIP_ERR:INVALID_ARGS', 'INVALID_ARGS'],
+    ['DEVGEN_CLIP_ERR:PAYLOAD_TOO_LARGE', 'PAYLOAD_TOO_LARGE'],
+    ['DEVGEN_CLIP_ERR:INVALID_BASE64', 'INVALID_BASE64'],
+    ['DEVGEN_CLIP_ERR:UNSUPPORTED_SET_SIGNATURE', 'UNSUPPORTED_SET_SIGNATURE'],
+    ['DEVGEN_CLIP_ERR:SERVICE_UNAVAILABLE', 'SERVICE_UNAVAILABLE'],
+    ['DEVGEN_CLIP_ERR:INVOKE_FAILED:SecurityException', 'INVOKE_FAILED'],
+  ];
+  for (const [token, expectedCode] of tokenCases) {
+    const parsed = ClipboardHelper.parseStructuredError(`WARN: notice\n${token}\n`);
+    assert.ok(parsed instanceof ClipboardHelperError, token);
+    assert.equal(parsed.code, expectedCode, token);
+    assert.equal('cause' in parsed, false, token);
+    assert.equal(util.inspect(parsed).includes(SENTINEL), false, token);
+  }
+  assert.equal(ClipboardHelper.parseStructuredError('DEVGEN_CLIP_OK'), undefined);
+
+  // 3. Clear status parser distinguishes CLEARED / SKIPPED_CHANGED / UNSUPPORTED / FAILED
+  assert.equal(ClipboardHelper.parseClearStatus('DEVGEN_CLIP_CLEAR_OK'), 'CLEARED');
+  assert.equal(ClipboardHelper.parseClearStatus('DEVGEN_CLIP_CLEAR_SKIPPED_CHANGED'), 'SKIPPED_CHANGED');
+  assert.equal(ClipboardHelper.parseClearStatus('DEVGEN_CLIP_CLEAR_UNSUPPORTED'), 'UNSUPPORTED');
+  assert.equal(ClipboardHelper.parseClearStatus('DEVGEN_CLIP_ERR:SERVICE_UNAVAILABLE'), 'FAILED');
+  assert.equal(ClipboardHelper.parseClearStatus('java.lang.SecurityException\nDEVGEN_CLIP_CLEAR_OK'), 'FAILED');
+  assert.equal(ClipboardHelper.parseClearStatus('DEVGEN_CLIP_CLEAR_OK\nDEVGEN_CLIP_CLEAR_SKIPPED_CHANGED'), 'FAILED');
+  assert.equal(ClipboardHelper.parseClearStatus('DEVGEN_CLIP_CLEAR_OK\nDEVGEN_CLIP_CLEAR_OK'), 'FAILED');
+  assert.equal(ClipboardHelper.parseClearStatus('UNKNOWN_OUTPUT'), 'FAILED');
+
+  // 4. Production trust anchor & preflight validation (ZERO ADB calls, NO legacy fallback)
+  {
+    let adbCalls = 0;
+    let resolveCalls = 0;
+    let invalidateCalls = 0;
+    const zeroCallBridge = {
+      resolveActiveSerial: async () => {
+        resolveCalls++;
+        return 'never-called';
+      },
+      invalidateHierarchyCache: () => {
+        invalidateCalls++;
+      },
+      executeShell: async () => {
+        adbCalls++;
+        throw new Error('ADB must not be called');
+      },
+      executeShellWithStdin: async () => {
+        adbCalls++;
+        throw new Error('ADB stdin must not be called');
+      },
+    } as unknown as AdbBridge;
+
+    // Public production API rejects even a valid self-hashed clean-room DEX because allowlist is empty
+    await assert.rejects(
+      ClipboardHelper.setClipboardWithStdin(zeroCallBridge, `বাংলা ${SENTINEL}`, 'zero-serial', nonceA, dexV1),
+      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'CLEAN_ROOM_DEX_UNAVAILABLE'
+    );
+    await assert.rejects(
+      ClipboardHelper.clearClipboard(zeroCallBridge, 'zero-serial', nonceA, dexV1),
+      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'CLEAN_ROOM_DEX_UNAVAILABLE'
+    );
+    await assert.rejects(
+      ClipboardHelper.setClipboardWithStdin(zeroCallBridge, `বাংলা ${SENTINEL}`, 'zero-serial', nonceA),
+      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'CLEAN_ROOM_DEX_UNAVAILABLE'
+    );
+
+    // TouchEngine.inputText runs preflight BEFORE ensureSerial() and invalidateHierarchyCache()
+    const engine = new TouchEngine(zeroCallBridge);
+    await assert.rejects(
+      engine.inputText(`বাংলা ${SENTINEL}`, {
+        verifyDelivery: false,
+        dismissKeyboard: false,
+        useCleanRoomClipboard: true,
+        cleanRoomDex: dexV1,
+      }),
+      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'CLEAN_ROOM_DEX_UNAVAILABLE'
+    );
+    await assert.rejects(
+      engine.inputText(`বাংলা ${SENTINEL}`, {
+        verifyDelivery: false,
+        dismissKeyboard: false,
+        useCleanRoomClipboard: true,
+      }),
+      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'CLEAN_ROOM_DEX_UNAVAILABLE'
+    );
+    assert.equal(resolveCalls, 0);
+    assert.equal(invalidateCalls, 0);
+    assert.equal(adbCalls, 0);
+
+    // Pure ASCII direct-text path stays unaffected even if useCleanRoomClipboard is true without cleanRoomDex
+    const asciiCommands: string[] = [];
+    const asciiBridge = {
+      resolveActiveSerial: async () => 'ascii-serial',
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_s: string, cmd: string) => {
+        asciiCommands.push(cmd);
+        return '';
+      },
+      executeShellWithStdin: async () => {
+        throw new Error('ASCII path must not invoke exec-in');
+      },
+    } as unknown as AdbBridge;
+    const asciiRes = await new TouchEngine(asciiBridge).inputText('hello', {
+      verifyDelivery: false,
+      dismissKeyboard: false,
+      useCleanRoomClipboard: true,
+    });
+    assert.equal(asciiRes.success, true);
+    assert.ok(asciiCommands.some((c) => c.startsWith("input text 'hello'")));
+  }
+
+  // 5. Validation checks reject untrusted, legacy, oversized, malformed/non-canonical Base64, bad magic (0 ADB calls)
+  {
+    const legacySource = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'touch', 'clipboard-helper.ts'), 'utf8');
+    const legacyMatch = /const DEVGEN_LITE_CLIP_DEX_BASE64 =\s*\r?\n\s*'([^']+)'/.exec(legacySource);
+    assert.ok(legacyMatch);
+    const legacyB64 = legacyMatch[1];
+
+    const untrustedDex = makeSyntheticDex('untrusted-dex');
+    const legacyMod = await loadCleanRoomModuleForTest([LEGACY_CLIP_SHA256, dexV1.expectedSha256]);
+    const oversizedDex = makeSyntheticDex('oversized', '038', MAX_CLEAN_ROOM_CLIP_DEX_BYTES + 1);
+    const oversizedB64Dex = makeSyntheticDex('oversized-b64', '038', MAX_CLEAN_ROOM_CLIP_DEX_BYTES + 3);
+    const oversizedMod = await loadCleanRoomModuleForTest([oversizedDex.expectedSha256, oversizedB64Dex.expectedSha256]);
+    assert.equal(oversizedDex.base64.length, MAX_CLEAN_ROOM_CLIP_DEX_BASE64_BYTES);
+    assert.ok(oversizedB64Dex.base64.length > MAX_CLEAN_ROOM_CLIP_DEX_BASE64_BYTES);
+
+    const nonDexBuf = Buffer.from('not-a-dex-payload');
+    const nonDexSha = crypto.createHash('sha256').update(nonDexBuf).digest('hex');
+    const nonDexMod = await loadCleanRoomModuleForTest([nonDexSha]);
+
+    const invalidCases: Array<[() => unknown, string]> = [
+      [() => testMod.ClipboardHelper.validateCleanRoomArtifact(untrustedDex), 'untrusted digest'],
+      [() => legacyMod.ClipboardHelper.validateCleanRoomArtifact({ base64: legacyB64, expectedSha256: LEGACY_CLIP_SHA256 }), 'legacy expectedSha256'],
+      [() => legacyMod.ClipboardHelper.validateCleanRoomArtifact({ base64: legacyB64, expectedSha256: dexV1.expectedSha256 }), 'legacy bytes with clean-room sha'],
+      [() => testMod.ClipboardHelper.validateCleanRoomArtifact({ base64: dexV1.base64, expectedSha256: dexV1.expectedSha256.toUpperCase() }), 'uppercase sha256'],
+      [() => testMod.ClipboardHelper.validateCleanRoomArtifact({ base64: dexV1.base64, expectedSha256: dexV1.expectedSha256.slice(0, 32) }), 'short sha256'],
+      [() => oversizedMod.ClipboardHelper.validateCleanRoomArtifact(oversizedDex), 'oversized decoded DEX bytes'],
+      [() => oversizedMod.ClipboardHelper.validateCleanRoomArtifact(oversizedB64Dex), 'oversized Base64 payload'],
+      [() => testMod.ClipboardHelper.validateCleanRoomArtifact({ base64: '', expectedSha256: dexV1.expectedSha256 }), 'empty base64'],
+      [() => testMod.ClipboardHelper.validateCleanRoomArtifact({ base64: `${dexV1.base64}\n`, expectedSha256: dexV1.expectedSha256 }), 'newline in base64'],
+      [() => testMod.ClipboardHelper.validateCleanRoomArtifact({ base64: ` ${dexV1.base64}`, expectedSha256: dexV1.expectedSha256 }), 'leading space in base64'],
+      [() => testMod.ClipboardHelper.validateCleanRoomArtifact({ base64: dexV1.base64.replace(/=+$/, ''), expectedSha256: dexV1.expectedSha256 }), 'unpadded base64'],
+      [() => testMod.ClipboardHelper.validateCleanRoomArtifact({ base64: dexV1.base64.replace(/[A-Za-z0-9]/, '_'), expectedSha256: dexV1.expectedSha256 }), 'url-safe base64'],
+      [() => testMod.ClipboardHelper.validateCleanRoomArtifact({ base64: 'AB==', expectedSha256: dexV1.expectedSha256 }), 'non-canonical trailing pad bits'],
+      [() => nonDexMod.ClipboardHelper.validateCleanRoomArtifact({ base64: nonDexBuf.toString('base64'), expectedSha256: nonDexSha }), 'invalid DEX magic header'],
+      [() => testMod.ClipboardHelper.validateCleanRoomArtifact({ base64: dexV2.base64, expectedSha256: dexV1.expectedSha256 }), 'digest mismatch'],
+    ];
+
+    for (const [fn, label] of invalidCases) {
+      assert.throws(
+        fn,
+        (err: unknown) => err instanceof Error && err.name === 'ClipboardHelperError' && (err as { code?: string }).code === 'DEX_INTEGRITY_FAILED',
+        `expected DEX_INTEGRITY_FAILED for ${label}`
+      );
+    }
+  }
+
+  // 6. Stdin transport uses artifact-specific immutable path, keeps Base64 out of argv, never touches legacy path
+  {
+    const serial = 'phase2-stdin-serial';
+    const seenShellCmds: string[] = [];
+    const seenStdinCmds: string[] = [];
+    let lastStdin = '';
+    const bridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        seenShellCmds.push(cmd);
+        assert.equal(cmd.includes(LEGACY_CLIP_REMOTE_PATH), false, 'clean-room must never touch legacy path');
+        if (cmd === `sha256sum ${pathV1} 2>/dev/null`) return `${dexV1.expectedSha256}  ${pathV1}`;
+        if (cmd === 'command -v sha256sum 2>/dev/null') return '/system/bin/sha256sum';
+        if (cmd.includes(`CLASSPATH=${pathV1} app_process /data/local/tmp devgen.DevGenClip clear `)) {
+          return 'DEVGEN_CLIP_CLEAR_SKIPPED_CHANGED';
+        }
+        return '';
+      },
+      executeShellWithStdin: async (_s: string, cmd: string, stdinData: Buffer | string) => {
+        seenStdinCmds.push(cmd);
+        lastStdin = typeof stdinData === 'string' ? stdinData : stdinData.toString('utf8');
+        return 'DEVGEN_CLIP_OK';
+      },
+    } as unknown as AdbBridge;
+
+    // Invalid nonce rejected before deploy/spawn
+    await assert.rejects(
+      testMod.ClipboardHelper.setClipboardWithStdin(bridge, `বাংলা ${SENTINEL}`, serial, 'bad-nonce', dexV1),
+      (err: unknown) => isModError(err, 'INVALID_ARGS')
+    );
+    assert.equal(seenShellCmds.length, 0);
+    assert.equal(seenStdinCmds.length, 0);
+
+    // Multi-script payload: Bengali + emoji (4-byte UTF-8) + CJK
+    const multiScript = `বাংলা 😀 漢字 ${SENTINEL}`;
+    const expectedB64 = Buffer.from(multiScript, 'utf8').toString('base64');
+    assert.equal(await testMod.ClipboardHelper.setClipboardWithStdin(bridge, multiScript, serial, nonceA, dexV1), true);
+    assert.equal(seenStdinCmds.length, 1);
+    assert.equal(lastStdin, expectedB64);
+    assert.equal(seenStdinCmds[0], `CLASSPATH=${pathV1} app_process /data/local/tmp devgen.DevGenClip set ${nonceA}`);
+    assert.equal(seenStdinCmds[0].includes(expectedB64), false, 'Base64 payload must never appear in argv');
+    assert.equal(seenStdinCmds[0].includes(SENTINEL), false, 'sentinel must never appear in argv');
+
+    // Nonce-guarded clear invokes exact same artifact path and preserves clip on SKIPPED_CHANGED
+    assert.equal(await testMod.ClipboardHelper.clearClipboard(bridge, serial, nonceA, dexV1), 'SKIPPED_CHANGED');
+    assert.ok(seenShellCmds.includes(`CLASSPATH=${pathV1} app_process /data/local/tmp devgen.DevGenClip clear ${nonceA}`));
+
+    // Boundary check: emoji 4-byte UTF-8 overflow rejected pre-spawn
+    const emojiOver = '😀'.repeat(16_385); // 65,540 bytes > 65,536 bytes
+    assert.ok(emojiOver.length < MAX_CLIPBOARD_BYTES);
+    assert.ok(Buffer.byteLength(emojiOver, 'utf8') > MAX_CLIPBOARD_BYTES);
+    await assert.rejects(
+      testMod.ClipboardHelper.setClipboardWithStdin(bridge, emojiOver, serial, nonceA, dexV1),
+      (err: unknown) => isModError(err, 'PAYLOAD_TOO_LARGE')
+    );
+    assert.equal(seenStdinCmds.length, 1);
+
+    // Mixed DEVGEN_CLIP_ERR + DEVGEN_CLIP_OK preserves structured error
+    const mixedBridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === `sha256sum ${pathV1} 2>/dev/null`) return `${dexV1.expectedSha256}  ${pathV1}`;
+        return '';
+      },
+      executeShellWithStdin: async () => 'DEVGEN_CLIP_ERR:INVALID_BASE64\nDEVGEN_CLIP_OK',
+    } as unknown as AdbBridge;
+    await assert.rejects(
+      testMod.ClipboardHelper.setClipboardWithStdin(mixedBridge, `বাংলা ${SENTINEL}`, 'phase2-mixed-err', nonceA, dexV1),
+      (err: unknown) => isModError(err, 'INVALID_BASE64') && !(err instanceof Error && 'cause' in err)
+    );
+  }
+
+  // 7. Concurrent calls with different clean-room artifact versions never collide or touch legacy
+  {
+    const serial = 'phase2-concurrent-serial';
+    const present = new Set<string>();
+    const invocations: string[] = [];
+    let releaseV1!: () => void;
+    const v1Gate = new Promise<void>((resolve) => { releaseV1 = resolve; });
+
+    const concurrentBridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        assert.equal(cmd.includes(LEGACY_CLIP_REMOTE_PATH), false);
+        if (cmd === `sha256sum ${pathV1} 2>/dev/null`) {
+          await v1Gate;
+          return present.has(pathV1) ? `${dexV1.expectedSha256}  ${pathV1}` : '';
+        }
+        if (cmd === `sha256sum ${pathV2} 2>/dev/null`) {
+          return present.has(pathV2) ? `${dexV2.expectedSha256}  ${pathV2}` : '';
+        }
+        if (cmd === 'command -v sha256sum 2>/dev/null') return '/system/bin/sha256sum';
+        if (cmd.includes(`> ${pathV1}`)) { present.add(pathV1); return ''; }
+        if (cmd.includes(`> ${pathV2}`)) { present.add(pathV2); return ''; }
+        return '';
+      },
+      executeShellWithStdin: async (_s: string, cmd: string) => {
+        invocations.push(cmd);
+        return 'DEVGEN_CLIP_OK';
+      },
+    } as unknown as AdbBridge;
+
+    const p1 = testMod.ClipboardHelper.setClipboardWithStdin(concurrentBridge, 'বাংলা-1', serial, nonceA, dexV1);
+    const p2 = testMod.ClipboardHelper.setClipboardWithStdin(concurrentBridge, 'বাংলা-2', serial, nonceB, dexV2);
+    // v2 completes independently while v1 is still waiting on its sha256sum gate
+    assert.equal(await p2, true);
+    releaseV1();
+    assert.equal(await p1, true);
+
+    assert.equal(present.has(pathV1), true);
+    assert.equal(present.has(pathV2), true);
+    assert.ok(invocations.includes(`CLASSPATH=${pathV1} app_process /data/local/tmp devgen.DevGenClip set ${nonceA}`));
+    assert.ok(invocations.includes(`CLASSPATH=${pathV2} app_process /data/local/tmp devgen.DevGenClip set ${nonceB}`));
+  }
+
+  // 8. Strict remote SHA-256 verification: NO size-only fallback when sha256sum is unavailable
+  {
+    const serial = 'phase2-no-sha256sum';
+    let wcCalled = false;
+    let uploadCalled = false;
+    let appProcessCalled = false;
+    const noShaBridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd.startsWith('sha256sum ')) return '';
+        if (cmd === 'command -v sha256sum 2>/dev/null') return '';
+        if (cmd.startsWith('wc -c')) { wcCalled = true; return String(Buffer.from(dexV1.base64, 'base64').length); }
+        if (cmd.includes('base64 -d')) { uploadCalled = true; return ''; }
+        return '';
+      },
+      executeShellWithStdin: async () => { appProcessCalled = true; return 'DEVGEN_CLIP_OK'; },
+    } as unknown as AdbBridge;
+
+    await assert.rejects(
+      testMod.ClipboardHelper.setClipboardWithStdin(noShaBridge, `বাংলা ${SENTINEL}`, serial, nonceA, dexV1),
+      (err: unknown) => isModError(err, 'DEX_INTEGRITY_FAILED') && err instanceof Error && err.message.includes('sha256_unavailable')
+    );
+    assert.equal(wcCalled, false, 'clean-room must never fall back to wc -c size check');
+    assert.equal(uploadCalled, false, 'clean-room must not upload bytes when sha256sum is unavailable');
+    assert.equal(appProcessCalled, false, 'app_process must never execute without SHA-256 verification');
+
+    // Post-deploy digest mismatch deletes unverified file and aborts before app_process
+    const mismatchSerial = 'phase2-post-mismatch';
+    let uploaded = false;
+    let removed = false;
+    let invoked = false;
+    const mismatchBridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === `sha256sum ${pathV2} 2>/dev/null`) {
+          return uploaded ? `${'0'.repeat(64)}  ${pathV2}` : '';
+        }
+        if (cmd === 'command -v sha256sum 2>/dev/null') return '/system/bin/sha256sum';
+        if (cmd.includes(`base64 -d > ${pathV2}`)) { uploaded = true; return ''; }
+        if (cmd === `rm -f ${pathV2}`) { removed = true; return ''; }
+        return '';
+      },
+      executeShellWithStdin: async () => { invoked = true; return 'DEVGEN_CLIP_OK'; },
+    } as unknown as AdbBridge;
+
+    await assert.rejects(
+      testMod.ClipboardHelper.setClipboardWithStdin(mismatchBridge, `বাংলা ${SENTINEL}`, mismatchSerial, nonceA, dexV2),
+      (err: unknown) => isModError(err, 'DEX_INTEGRITY_FAILED') && err instanceof Error && err.message.includes('sha256_mismatch')
+    );
+    assert.equal(uploaded, true);
+    assert.equal(removed, true, 'unverified clean-room DEX must be deleted on mismatch');
+    assert.equal(invoked, false, 'app_process must not run on post-deploy mismatch');
+
+    // Direct DexDeployer strict single-line sha256sum parsing matrix (requireSha256: true vs legacy false)
+    const strictDexDeployer = new DexDeployer({ remotePath: pathV1, base64: dexV1.base64, requireSha256: true });
+    const legacySizeDeployer = new DexDeployer({ remotePath: LEGACY_CLIP_REMOTE_PATH, base64: dexV1.base64, requireSha256: false });
+
+    const strictCases: Array<[string, string]> = [
+      ['', 'sha256_missing_or_malformed'],
+      [`${dexV1.expectedSha256}  ${pathV1}\n${dexV1.expectedSha256}  ${pathV1}`, 'sha256_missing_or_malformed'],
+      [`${dexV1.expectedSha256}  ${pathV1}\nWARNING: trailing diagnostic`, 'sha256_missing_or_malformed'],
+      [`${dexV1.expectedSha256}  ${pathV1} extra`, 'sha256_missing_or_malformed'],
+      [`not-a-hex-digest  ${pathV1}`, 'sha256_missing_or_malformed'],
+      [`${dexV1.expectedSha256.slice(0, 63)}  ${pathV1}`, 'sha256_missing_or_malformed'],
+      [`${dexV1.expectedSha256}  /data/local/tmp/other.dex`, 'sha256_missing_or_malformed'],
+      [`${dexV2.expectedSha256}  ${pathV1}`, 'sha256_mismatch'],
+    ];
+    for (const [shaOutput, expectedReason] of strictCases) {
+      let wrote = false;
+      let deleted = false;
+      const caseBridge = {
+        executeShell: async (_s: string, cmd: string) => {
+          if (cmd === `sha256sum ${pathV1} 2>/dev/null`) return shaOutput;
+          if (cmd === 'command -v sha256sum 2>/dev/null') return '/system/bin/sha256sum';
+          if (cmd.includes(`base64 -d > ${pathV1}`)) { wrote = true; return ''; }
+          if (cmd === `rm -f ${pathV1}`) { deleted = true; return ''; }
+          return '';
+        },
+      } as unknown as AdbBridge;
+      await assert.rejects(
+        strictDexDeployer.ensureDeployed(caseBridge, `strict-${expectedReason}-${shaOutput.length}`),
+        (err: unknown) => err instanceof DexDeploymentError && err.code === 'DEX_INTEGRITY_FAILED' && err.reason === expectedReason,
+        `expected ${expectedReason} for output ${JSON.stringify(shaOutput)}`
+      );
+      assert.equal(wrote, true);
+      assert.equal(deleted, true);
+    }
+
+    // Valid single line with optional blank surrounding lines succeeds
+    const validBridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === `sha256sum ${pathV1} 2>/dev/null`) return `\n${dexV1.expectedSha256}  ${pathV1}\r\n`;
+        return '';
+      },
+    } as unknown as AdbBridge;
+    await strictDexDeployer.ensureDeployed(validBridge, 'strict-valid-single-line');
+    assert.equal(strictDexDeployer.getVerificationMode('strict-valid-single-line'), 'sha256');
+
+    // Legacy deployer (requireSha256: false) preserves first-line parsing behavior
+    const legacyMultiLineBridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === `sha256sum ${LEGACY_CLIP_REMOTE_PATH} 2>/dev/null`) {
+          return `${dexV1.expectedSha256}  ${LEGACY_CLIP_REMOTE_PATH}\nlegacy trailing note`;
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+    await legacySizeDeployer.ensureDeployed(legacyMultiLineBridge, 'legacy-multiline-ok');
+    assert.equal(legacySizeDeployer.getVerificationMode('legacy-multiline-ok'), 'sha256');
+  }
+
+  // 9. Scoped cache invalidation & legacy path remains completely unchanged
+  {
+    const serial = 'phase2-scoped-cache';
+    let legacyProbes = 0;
+    let v1Probes = 0;
+    let v2Probes = 0;
+    let failV1Next = false;
+    const scopedBridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === `sha256sum ${LEGACY_CLIP_REMOTE_PATH} 2>/dev/null`) {
+          legacyProbes++;
+          return `${LEGACY_CLIP_SHA256}  ${LEGACY_CLIP_REMOTE_PATH}`;
+        }
+        if (cmd.startsWith(`CLASSPATH=${LEGACY_CLIP_REMOTE_PATH} app_process`)) return 'DEVGEN_CLIP_OK';
+        if (cmd === `sha256sum ${pathV1} 2>/dev/null`) { v1Probes++; return `${dexV1.expectedSha256}  ${pathV1}`; }
+        if (cmd === `sha256sum ${pathV2} 2>/dev/null`) { v2Probes++; return `${dexV2.expectedSha256}  ${pathV2}`; }
+        return '';
+      },
+      executeShellWithStdin: async (_s: string, cmd: string) => {
+        if (failV1Next && cmd.includes(pathV1)) {
+          failV1Next = false;
+          return 'java.lang.ClassNotFoundException: devgen.DevGenClip';
+        }
+        return 'DEVGEN_CLIP_OK';
+      },
+    } as unknown as AdbBridge;
+
+    // Warm legacy, v1, and v2 caches (using the same module instance so clearDeploymentCache scope is verified)
+    assert.equal(await testMod.ClipboardHelper.setClipboard(scopedBridge, 'বাংলা', serial), true);
+    assert.equal(await testMod.ClipboardHelper.setClipboardWithStdin(scopedBridge, 'বাংলা-1', serial, nonceA, dexV1), true);
+    assert.equal(await testMod.ClipboardHelper.setClipboardWithStdin(scopedBridge, 'বাংলা-2', serial, nonceB, dexV2), true);
+    assert.deepEqual([legacyProbes, v1Probes, v2Probes], [1, 1, 1]);
+
+    // Missing/corrupt DEX error on v1 evicts ONLY v1
+    failV1Next = true;
+    await assert.rejects(
+      testMod.ClipboardHelper.setClipboardWithStdin(scopedBridge, 'বাংলা-1', serial, nonceA, dexV1),
+      (err: unknown) => isModError(err, 'DEX_MISSING_OR_CORRUPT')
+    );
+    assert.equal(await testMod.ClipboardHelper.setClipboard(scopedBridge, 'বাংলা', serial), true);
+    assert.equal(await testMod.ClipboardHelper.setClipboardWithStdin(scopedBridge, 'বাংলা-2', serial, nonceB, dexV2), true);
+    assert.equal(await testMod.ClipboardHelper.setClipboardWithStdin(scopedBridge, 'বাংলা-1', serial, nonceA, dexV1), true);
+    assert.deepEqual([legacyProbes, v1Probes, v2Probes], [1, 2, 1]);
+
+    // clearDeploymentCache(serial) clears legacy + all clean-room entries
+    testMod.ClipboardHelper.clearDeploymentCache(serial);
+    assert.equal(await testMod.ClipboardHelper.setClipboard(scopedBridge, 'বাংলা', serial), true);
+    assert.equal(await testMod.ClipboardHelper.setClipboardWithStdin(scopedBridge, 'বাংলা-2', serial, nonceB, dexV2), true);
+    assert.deepEqual([legacyProbes, v1Probes, v2Probes], [2, 2, 2]);
+  }
+
+  // 10. TouchEngine clean-room lifecycle & MCP structured payload (without leaking sentinels)
+  {
+    const serial = 'phase2-lifecycle-serial';
+    const bridge = {
+      resolveActiveSerial: async () => serial,
+      invalidateHierarchyCache: () => {},
+      executeShell: async () => '',
+      executeShellWithStdin: async () => 'DEVGEN_CLIP_OK',
+    } as unknown as AdbBridge;
+    const origValidate = ClipboardHelper.validateCleanRoomArtifact;
+    const origSetStdin = ClipboardHelper.setClipboardWithStdin;
+    const origClear = ClipboardHelper.clearClipboard;
+    const passedArtifacts: Array<CleanRoomDexArtifact | undefined> = [];
+    let clearResult: 'CLEARED' | 'SKIPPED_CHANGED' | 'FAILED' = 'SKIPPED_CHANGED';
+    let pasteShouldFail = false;
+
+    const engineBridge = {
+      ...bridge,
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === 'input keyevent 279' && pasteShouldFail) {
+          throw new Error('ADB command failed [sensitive payload omitted] (code 1)');
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+
+    ClipboardHelper.validateCleanRoomArtifact = () => {};
+    ClipboardHelper.setClipboardWithStdin = async (_b, _t, _s, _n, art) => {
+      passedArtifacts.push(art);
+      return true;
+    };
+    ClipboardHelper.clearClipboard = async (_b, _s, _n, art) => {
+      passedArtifacts.push(art);
+      return clearResult;
+    };
+    try {
+      const mutableOpts = { base64: dexV1.base64, expectedSha256: dexV1.expectedSha256 };
+      const engine = new TouchEngine(engineBridge);
+      const resSkipped = await engine.inputText(`বাংলা ${SENTINEL}`, {
+        serial,
+        verifyDelivery: false,
+        dismissKeyboard: false,
+        useCleanRoomClipboard: true,
+        cleanRoomDex: mutableOpts,
+        clipboardCleanupDelayMs: 0,
+      });
+      // Snapshot protection: mutate caller object after invocation
+      assert.equal(passedArtifacts.length, 2);
+      assert.equal(passedArtifacts[0]?.expectedSha256, dexV1.expectedSha256);
+      assert.equal(passedArtifacts[1]?.expectedSha256, dexV1.expectedSha256);
+      assert.notEqual(passedArtifacts[0], mutableOpts);
+      assert.equal(resSkipped.success, true);
+      assert.equal(resSkipped.clipboardCleanup, 'SKIPPED_CHANGED');
+      assert.equal(JSON.stringify(resSkipped).includes(SENTINEL), false);
+
+      clearResult = 'FAILED';
+      const resFailed = await engine.inputText(`বাংলা ${SENTINEL}`, {
+        serial,
+        verifyDelivery: false,
+        dismissKeyboard: false,
+        useCleanRoomClipboard: true,
+        cleanRoomDex: dexV1,
+        clipboardCleanupDelayMs: 0,
+      });
+      assert.equal(resFailed.success, true);
+      assert.equal(resFailed.clipboardCleanup, 'FAILED');
+      assert.match(resFailed.details, /Clipboard cleanup: FAILED/);
+
+      // Structured MCP response payload includes clipboardCleanup independently of success
+      const mcpCtx = {
+        bridge,
+        resolveTargetPackage: () => undefined,
+        invalidateSettledFreshness: () => {},
+        readInteractionSource: async () => undefined,
+        touchEngine: { inputText: async () => resSkipped },
+        checkInteractionHealth: async () => undefined,
+        observeContactOutcome: async () => ({ status: 'UNAVAILABLE' as const }),
+      } as unknown as ServerContext;
+      const mcpRes = await handleTouchTool(mcpCtx, 'devgen_lite_input_text', {
+        text: `বাংলা ${SENTINEL}`,
+        verifyDelivery: false,
+        settle: false,
+        dismissKeyboard: false,
+      });
+      assert.equal(mcpRes?.structuredContent?.success, true);
+      assert.equal(mcpRes?.structuredContent?.clipboardCleanup, 'SKIPPED_CHANGED');
+      assert.equal(JSON.stringify(mcpRes).includes(SENTINEL), false);
+
+      // Paste failure still triggers nonce-guarded cleanup and preserves original paste error
+      pasteShouldFail = true;
+      clearResult = 'CLEARED';
+      await assert.rejects(
+        engine.inputText(`বাংলা ${SENTINEL}`, {
+          serial,
+          verifyDelivery: false,
+          dismissKeyboard: false,
+          useCleanRoomClipboard: true,
+          cleanRoomDex: dexV1,
+          clipboardCleanupDelayMs: 0,
+        }),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /ADB command failed \[sensitive payload omitted\] \(code 1\)/);
+          assert.match(err.message, /\[Clipboard cleanup: CLEARED\]/);
+          assert.equal(err.message.includes(SENTINEL), false);
+          return true;
+        }
+      );
+    } finally {
+      ClipboardHelper.validateCleanRoomArtifact = origValidate;
+      ClipboardHelper.setClipboardWithStdin = origSetStdin;
+      ClipboardHelper.clearClipboard = origClear;
+    }
+  }
+
+  // 11. Real AdbBridge.executeShellWithStdin failure & redaction (using Node stub, no ADB/device)
+  {
+    const stubBridge = new AdbBridge({ adbPath: process.execPath, defaultTimeoutMs: 2000 });
+    const fakeSerial = 'phase2-node-stub';
+    await assert.rejects(
+      stubBridge.executeShellWithStdin(fakeSerial, 'unused-cmd', Buffer.from(`secret-${SENTINEL}`), 2000, true),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /^ADB command failed \[sensitive payload omitted\]/);
+        assert.equal(err.message.includes(SENTINEL), false);
+        assert.equal(err.message.includes(fakeSerial), false);
+        return true;
+      }
+    );
+  }
+
+  // 12. DEX manifest script passes & build.mjs rejects missing --out argument
+  {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const { stdout } = await execFileAsync(process.execPath, [path.join(repoRoot, 'scripts', 'verify-dex.mjs')]);
+    assert.match(stdout, /DEX manifest verified: DevGenClip \[legacyEmbedded\]/);
+    assert.match(stdout, /9e2edecee32ec680b32fc437db083f04a2d450c689eed0d9d629e141b898fe40/);
+
+    await assert.rejects(
+      execFileAsync(process.execPath, [path.join(repoRoot, 'android-helpers', 'build.mjs'), '--out']),
+      /Missing output file path after --out/
+    );
+    await assert.rejects(
+      execFileAsync(process.execPath, [path.join(repoRoot, 'android-helpers', 'build.mjs'), '--out', '--check-reproducible']),
+      /Missing output file path after --out/
     );
   }
 });

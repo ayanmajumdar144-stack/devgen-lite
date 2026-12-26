@@ -287,6 +287,126 @@ export class AdbBridge {
   }
 
   /**
+   * Execute an ADB `exec-in` command with binary-safe stdin piping, explicit EOF, and watchdog timeout.
+   * When `sensitive` is true, command arguments, stdin, and raw stdout/stderr are omitted from errors.
+   */
+  async executeShellWithStdin(
+    serial: string,
+    command: string,
+    stdinData: Buffer | string,
+    timeoutMs?: number,
+    sensitive = false
+  ): Promise<string> {
+    if (!serial) throw new Error('Target device serial is required to execute ADB exec-in command.');
+    const timeout = timeoutMs || this.defaultTimeoutMs;
+    const args = ['-s', serial, 'exec-in', command];
+    const payload = typeof stdinData === 'string' ? Buffer.from(stdinData, 'utf8') : stdinData;
+
+    return new Promise((resolve, reject) => {
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let stdoutLen = 0;
+      let stderrLen = 0;
+      let settled = false;
+      let killTimer: NodeJS.Timeout | undefined;
+      const MAX_BYTES = 10 * 1024 * 1024;
+
+      const proc = spawn(this.adbPath, args, {
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+      const terminateProcess = () => {
+        try { proc.stdin.destroy(); } catch { /* ignore */ }
+        try { proc.stdout.destroy(); } catch { /* ignore */ }
+        try { proc.stderr.destroy(); } catch { /* ignore */ }
+        try { proc.kill('SIGTERM'); } catch { /* ignore */ }
+        if (!killTimer && proc.exitCode === null) {
+          killTimer = setTimeout(() => {
+            if (proc.exitCode === null) {
+              try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+            }
+          }, 1000);
+          killTimer.unref();
+        }
+      };
+
+      const finish = (err?: Error, output?: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve(output ?? '');
+      };
+
+      const timer = setTimeout(() => {
+        terminateProcess();
+        finish(
+          new Error(`ADB command timed out after ${timeout}ms [${sensitive ? 'sensitive payload omitted' : args.join(' ')}]`)
+        );
+      }, timeout);
+
+      proc.stdout.on('data', (chunk: Buffer) => {
+        stdoutLen += chunk.length;
+        if (stdoutLen <= MAX_BYTES) stdoutChunks.push(chunk);
+        else {
+          terminateProcess();
+          finish(new Error(`ADB command failed [${sensitive ? 'sensitive payload omitted' : args.join(' ')}]`));
+        }
+      });
+
+      proc.stderr.on('data', (chunk: Buffer) => {
+        stderrLen += chunk.length;
+        if (stderrLen <= MAX_BYTES) stderrChunks.push(chunk);
+      });
+
+      proc.on('error', (err: NodeJS.ErrnoException) => {
+        if (killTimer) clearTimeout(killTimer);
+        if (sensitive) {
+          const code = typeof err.code === 'string' && /^E[A-Z]+$/.test(err.code) ? ` (code ${err.code})` : '';
+          finish(new Error(`ADB command failed [sensitive payload omitted]${code}`));
+        } else {
+          finish(new Error(`ADB command failed [${args.join(' ')}]: ${err.message}`));
+        }
+      });
+
+      proc.stdin.on('error', () => {
+        // EPIPE can fire when the remote side closes early; wait for close handler to report exit status.
+      });
+
+      proc.on('close', (code: number | null) => {
+        if (killTimer) clearTimeout(killTimer);
+        const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+        const stderr = Buffer.concat(stderrChunks).toString('utf8');
+        if (code === 0) {
+          finish(undefined, stripDaemonBanner(stdout));
+          return;
+        }
+        const rawError = stderr || stdout || '';
+        if (/no devices\/emulators found|device '[^']+' not found|device offline|device unauthorized/i.test(rawError)) {
+          this.cachedActiveSerial = undefined;
+          this.cachedHierarchy.clear();
+          this.resolutionCache.clear();
+          this.deviceMetadataCache.clear();
+          this.refreshRateCache.clear();
+          ClipboardHelper.clearDeploymentCache();
+          PinchHelper.clearDeploymentCache();
+          InspectHelper.clearDeploymentCache();
+        }
+        if (sensitive) {
+          const codeSuffix = typeof code === 'number' ? ` (code ${code})` : '';
+          finish(new Error(`ADB command failed [sensitive payload omitted]${codeSuffix}`));
+        } else {
+          const detail = rawError ? `: ${stripDaemonBanner(rawError)}` : '';
+          finish(new Error(`ADB command failed [${args.join(' ')}]${detail}`));
+        }
+      });
+
+      proc.stdin.end(payload);
+    });
+  }
+
+  /**
    * Resolves target serial or automatically discovers the active online device.
    * Centralized single source of truth: the discovered serial is cached once and
    * shared by every hardware service until it is invalidated.

@@ -1,0 +1,134 @@
+name: DEX Reproducibility
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'android-helpers/**'
+      - 'scripts/verify-dex.mjs'
+      - 'src/touch/clipboard-helper.ts'
+      - '.github/workflows/dex-reproducibility.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'android-helpers/**'
+      - 'scripts/verify-dex.mjs'
+      - 'src/touch/clipboard-helper.ts'
+      - '.github/workflows/dex-reproducibility.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dex-repro-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-and-verify-devgen-clip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Verify embedded DEX manifest integrity
+        run: node scripts/verify-dex.mjs
+
+      - name: Install pinned Android SDK components (android-34, build-tools 35.0.0)
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          if [ -z "$SDK_ROOT" ]; then
+            echo "ANDROID_HOME / ANDROID_SDK_ROOT is not set on runner." >&2
+            exit 1
+          fi
+          SDKMANAGER="$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK_ROOT" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-34" "build-tools;35.0.0"
+
+      - name: Double-build DevGenClip and verify byte-for-byte reproducibility
+        run: node android-helpers/build.mjs --check-reproducible --out "$RUNNER_TEMP/devgen-clip.dex"
+
+      - name: Static bytecode policy scan (dexdump -d)
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          DEXDUMP="$SDK_ROOT/build-tools/35.0.0/dexdump"
+          DUMP_FILE="$RUNNER_TEMP/devgen-clip.dump"
+          "$DEXDUMP" -d "$RUNNER_TEMP/devgen-clip.dex" > "$DUMP_FILE"
+          head -n 5 "$DUMP_FILE"
+          if grep -Eq "Ljava/net/|Ljava/io/File|Ljava/lang/Runtime;\.exec|Ljava/lang/Process|Ldalvik/system/VMRuntime|printStackTrace|setHiddenApiExemptions|getPrimaryClipAsPackage|setPrimaryClipAsPackage|\"getPrimaryClip\"" "$DUMP_FILE"; then
+            echo "ERROR: Prohibited API or behavior found in clean-room DevGenClip bytecode!" >&2
+            exit 1
+          fi
+          echo "Static bytecode policy scan passed."
+
+      - name: Generate DEX verification manifest and SHA-256 checksum
+        env:
+          TARGET_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          STAGE_DIR="$RUNNER_TEMP/dex-artifact"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+          cp "$RUNNER_TEMP/devgen-clip.dex" "$STAGE_DIR/devgen-clip.dex"
+          CHECKED_OUT_SHA="$(git rev-parse HEAD)"
+          JDK_VERSION="$("$JAVA_HOME/bin/javac" -version 2>&1)"
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const stageDir = process.argv[1];
+            const dexPath = path.join(stageDir, "devgen-clip.dex");
+            const bytes = fs.readFileSync(dexPath);
+            const magic = bytes.subarray(0, 8).toString("ascii");
+            if (!/^dex\n\d{3}\0$/.test(magic)) {
+              throw new Error(`Invalid DEX magic header: ${JSON.stringify(magic)}`);
+            }
+            const dexVersion = magic.slice(4, 7);
+            const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+            fs.writeFileSync(path.join(stageDir, "devgen-clip.dex.sha256"), `${sha256}  devgen-clip.dex\n`, "utf8");
+            const manifest = {
+              schemaVersion: 1,
+              helper: "devgen.DevGenClip",
+              source: "android-helpers/src/devgen/DevGenClip.java",
+              commitSha: process.env.TARGET_COMMIT_SHA,
+              checkedOutSha: process.argv[2],
+              ref: process.env.GITHUB_REF,
+              event: process.env.GITHUB_EVENT_NAME,
+              workflowRunId: process.env.GITHUB_RUN_ID,
+              workflowRunAttempt: process.env.GITHUB_RUN_ATTEMPT,
+              workflowRunUrl: `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`,
+              runnerOs: process.env.RUNNER_OS,
+              jdkDistribution: "temurin",
+              jdkVersion: process.argv[3],
+              compileSdk: "android-34",
+              buildTools: "35.0.0",
+              dexVersion,
+              byteSize: bytes.length,
+              sha256,
+              reproducible: true,
+              staticPolicyScan: "passed",
+            };
+            fs.writeFileSync(path.join(stageDir, "verification-manifest.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
+            console.log(JSON.stringify(manifest, null, 2));
+          ' "$STAGE_DIR" "$CHECKED_OUT_SHA" "$JDK_VERSION"
+          (cd "$STAGE_DIR" && sha256sum -c devgen-clip.dex.sha256)
+          ls -la "$STAGE_DIR"
+
+      - name: Upload reproducible DEX verification artifact
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: devgen-clip-repro-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/dex-artifact/
+          retention-days: 30
+          if-no-files-found: error
+          include-hidden-files: false
