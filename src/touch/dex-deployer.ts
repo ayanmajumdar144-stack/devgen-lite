@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { AdbBridge } from '../device/adb-bridge.js';
+import { type AdbBridge, createAbortError, isAbortError } from '../device/adb-bridge.js';
 import { FrictionLogger } from '../mcp/friction-logger.js';
 
 /** Strict allowlist for on-device helper DEX paths to prevent unexpected shell interpolation. */
@@ -46,19 +46,41 @@ type VerifyResult =
   | { ok: true; mode: DexVerificationMode }
   | { ok: false; mode?: DexVerificationMode; reason: string };
 
+export interface DexEnsureOptions {
+  /** Optional cancellation signal for this caller; aborts shared deployment only when no active callers remain. */
+  signal?: AbortSignal;
+  /** Optional wall-clock deadline (epoch ms) for this caller. */
+  deadlineAt?: number;
+}
+
+interface DeploymentWaiter {
+  deadlineAt?: number;
+  resolve: () => void;
+  reject: (err: unknown) => void;
+  cleanup: () => void;
+}
+
+interface ActiveDeployment {
+  controller: AbortController;
+  waiters: Set<DeploymentWaiter>;
+  aborted: boolean;
+  settled: boolean;
+}
+
 /**
  * Deploys a precompiled helper DEX to a device once with read-only (`chmod 444`) permissions and
  * remembers which devices already carry a verified copy.
  *
  * Thread-safe: concurrent calls for the same device wait for the first deployment instead of racing
- * it. Prefers strict SHA-256 verification via `sha256sum`, falling back to strict `wc -c` byte-size
- * verification only when `sha256sum` is genuinely unavailable on the device (and disclosing that
- * degraded mode via stderr and `getVerificationMode`).
+ * it. Cancellation is ref-counted across active callers so aborting one caller never cancels another
+ * independent caller's in-flight deployment. Prefers strict SHA-256 verification via `sha256sum`,
+ * falling back to strict `wc -c` byte-size verification only when `sha256sum` is genuinely unavailable
+ * on the device (and disclosing that degraded mode via stderr and `getVerificationMode`).
  */
 export class DexDeployer {
   private readonly deployedSerials = new Set<string>();
   private readonly verificationModeBySerial = new Map<string, DexVerificationMode>();
-  private readonly deploymentLocks = new Map<string, Promise<void>>();
+  private readonly activeDeployments = new Map<string, ActiveDeployment>();
   private readonly fileName: string;
   private readonly byteSize: number;
   private readonly expectedSha256: string;
@@ -97,66 +119,196 @@ export class DexDeployer {
   }
 
   /** Ensures the DEX is present and verified on the target device; concurrent calls share one deployment. */
-  async ensureDeployed(bridge: AdbBridge, serial: string): Promise<void> {
+  async ensureDeployed(bridge: AdbBridge, serial: string, options?: DexEnsureOptions): Promise<void> {
+    const callerSignal = options?.signal;
+    const callerDeadlineAt = options?.deadlineAt;
+    if (callerSignal?.aborted) {
+      throw createAbortError('DEX deployment aborted');
+    }
+    if (callerDeadlineAt !== undefined && Date.now() >= callerDeadlineAt) {
+      throw createAbortError('DEX deployment deadline exceeded');
+    }
     if (this.deployedSerials.has(serial)) {
       return;
     }
 
-    const existingLock = this.deploymentLocks.get(serial);
-    if (existingLock) {
-      return existingLock;
+    let entry = this.activeDeployments.get(serial);
+    const isStarter = !entry || entry.aborted || entry.settled;
+    if (isStarter) {
+      entry = {
+        controller: new AbortController(),
+        waiters: new Set<DeploymentWaiter>(),
+        aborted: false,
+        settled: false,
+      };
+      this.activeDeployments.set(serial, entry);
     }
 
-    const deploymentPromise = (async () => {
-      try {
-        if (this.deployedSerials.has(serial)) {
-          return;
+    const activeEntry = entry!;
+    const waiterPromise = new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
+      const cleanup = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
         }
+        if (callerSignal && onAbort) {
+          callerSignal.removeEventListener('abort', onAbort);
+          onAbort = undefined;
+        }
+      };
+      const waiter: DeploymentWaiter = {
+        deadlineAt: callerDeadlineAt,
+        resolve,
+        reject,
+        cleanup,
+      };
+      const cancelWaiter = (err: Error) => {
+        if (!activeEntry.waiters.delete(waiter)) return;
+        cleanup();
+        if (activeEntry.waiters.size === 0 && !activeEntry.settled) {
+          activeEntry.aborted = true;
+          if (this.activeDeployments.get(serial) === activeEntry) {
+            this.activeDeployments.delete(serial);
+          }
+          activeEntry.controller.abort(err);
+        }
+        reject(err);
+      };
 
-        // Check if a verified copy is already present on device
-        const existingCheck = await this.verifyRemote(bridge, serial);
-        if (existingCheck.ok) {
-          this.markVerified(serial, existingCheck.mode);
-          return;
-        }
-        if (this.deployment.requireSha256 && existingCheck.reason === 'sha256_unavailable') {
-          this.clearDeploymentCache(serial);
-          const deviceTag = FrictionLogger.pseudonymizeSerial(serial) ?? 'unknown';
-          throw new DexDeploymentError(
-            'DEX_INTEGRITY_FAILED',
-            existingCheck.reason,
-            `DEX deployment integrity verification failed for ${this.deployment.remotePath} on ${deviceTag} (${existingCheck.reason})`
-          );
-        }
+      activeEntry.waiters.add(waiter);
 
-        // Remove any existing read-only/corrupt file before recreating with chmod 444
-        await bridge.executeShell(
-          serial,
-          `rm -f ${this.deployment.remotePath} && echo '${this.deployment.base64}' | base64 -d > ${this.deployment.remotePath} && chmod 444 ${this.deployment.remotePath}`
-        );
-
-        const postCheck = await this.verifyRemote(bridge, serial);
-        if (!postCheck.ok) {
-          await bridge.executeShell(serial, `rm -f ${this.deployment.remotePath}`).catch(() => '');
-          this.clearDeploymentCache(serial);
-          const deviceTag = FrictionLogger.pseudonymizeSerial(serial) ?? 'unknown';
-          throw new DexDeploymentError(
-            'DEX_INTEGRITY_FAILED',
-            postCheck.reason,
-            `DEX deployment integrity verification failed for ${this.deployment.remotePath} on ${deviceTag} (${postCheck.reason})`
-          );
-        }
-        this.markVerified(serial, postCheck.mode);
-      } catch (err) {
-        this.clearDeploymentCache(serial);
-        throw err;
-      } finally {
-        this.deploymentLocks.delete(serial);
+      if (callerSignal) {
+        onAbort = () => cancelWaiter(createAbortError('DEX deployment aborted'));
+        callerSignal.addEventListener('abort', onAbort, { once: true });
       }
-    })();
+      if (callerDeadlineAt !== undefined) {
+        const remaining = callerDeadlineAt - Date.now();
+        if (remaining <= 0) {
+          cancelWaiter(createAbortError('DEX deployment deadline exceeded'));
+          return;
+        }
+        timer = setTimeout(() => cancelWaiter(createAbortError('DEX deployment deadline exceeded')), remaining);
+      }
+    });
 
-    this.deploymentLocks.set(serial, deploymentPromise);
-    return deploymentPromise;
+    if (isStarter && !activeEntry.aborted) {
+      void this.runDeployment(bridge, serial, activeEntry);
+    }
+
+    return waiterPromise;
+  }
+
+  private effectiveDeadlineAt(entry: ActiveDeployment): number | undefined {
+    let maxDeadline: number | undefined;
+    for (const waiter of entry.waiters) {
+      if (waiter.deadlineAt === undefined) {
+        return undefined;
+      }
+      if (maxDeadline === undefined || waiter.deadlineAt > maxDeadline) {
+        maxDeadline = waiter.deadlineAt;
+      }
+    }
+    return maxDeadline;
+  }
+
+  private ensureEntryActive(entry: ActiveDeployment): void {
+    if (entry.aborted || entry.controller.signal.aborted) {
+      throw createAbortError('DEX deployment aborted');
+    }
+    const deadlineAt = this.effectiveDeadlineAt(entry);
+    if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+      throw createAbortError('DEX deployment deadline exceeded');
+    }
+  }
+
+  private boundedTimeoutMs(entry: ActiveDeployment): number | undefined {
+    this.ensureEntryActive(entry);
+    const deadlineAt = this.effectiveDeadlineAt(entry);
+    if (deadlineAt === undefined) return undefined;
+    return Math.max(1, deadlineAt - Date.now());
+  }
+
+  private async runDeployment(bridge: AdbBridge, serial: string, entry: ActiveDeployment): Promise<void> {
+    const signal = entry.controller.signal;
+    const settleAll = (err?: unknown) => {
+      entry.settled = true;
+      if (this.activeDeployments.get(serial) === entry) {
+        this.activeDeployments.delete(serial);
+      }
+      const pending = Array.from(entry.waiters);
+      entry.waiters.clear();
+      for (const waiter of pending) {
+        waiter.cleanup();
+        if (err !== undefined) {
+          waiter.reject(err);
+        } else {
+          waiter.resolve();
+        }
+      }
+    };
+
+    try {
+      this.ensureEntryActive(entry);
+      if (this.deployedSerials.has(serial)) {
+        settleAll();
+        return;
+      }
+
+      // Check if a verified copy is already present on device
+      const existingCheck = await this.verifyRemote(bridge, serial, entry);
+      this.ensureEntryActive(entry);
+      if (existingCheck.ok) {
+        this.markVerified(serial, existingCheck.mode);
+        settleAll();
+        return;
+      }
+      if (this.deployment.requireSha256 && existingCheck.reason === 'sha256_unavailable') {
+        this.clearDeploymentCache(serial);
+        const deviceTag = FrictionLogger.pseudonymizeSerial(serial) ?? 'unknown';
+        throw new DexDeploymentError(
+          'DEX_INTEGRITY_FAILED',
+          existingCheck.reason,
+          `DEX deployment integrity verification failed for ${this.deployment.remotePath} on ${deviceTag} (${existingCheck.reason})`
+        );
+      }
+
+      // Remove any existing read-only/corrupt file before recreating with chmod 444
+      const deployTimeout = this.boundedTimeoutMs(entry);
+      await bridge.executeShell(
+        serial,
+        `rm -f ${this.deployment.remotePath} && echo '${this.deployment.base64}' | base64 -d > ${this.deployment.remotePath} && chmod 444 ${this.deployment.remotePath}`,
+        deployTimeout,
+        false,
+        signal
+      );
+      this.ensureEntryActive(entry);
+
+      const postCheck = await this.verifyRemote(bridge, serial, entry);
+      this.ensureEntryActive(entry);
+      if (!postCheck.ok) {
+        const cleanupTimeout = this.boundedTimeoutMs(entry);
+        await bridge.executeShell(serial, `rm -f ${this.deployment.remotePath}`, cleanupTimeout, false, signal).catch((err) => {
+          if (entry.aborted || signal.aborted || isAbortError(err)) throw err;
+          return '';
+        });
+        this.clearDeploymentCache(serial);
+        const deviceTag = FrictionLogger.pseudonymizeSerial(serial) ?? 'unknown';
+        throw new DexDeploymentError(
+          'DEX_INTEGRITY_FAILED',
+          postCheck.reason,
+          `DEX deployment integrity verification failed for ${this.deployment.remotePath} on ${deviceTag} (${postCheck.reason})`
+        );
+      }
+      this.markVerified(serial, postCheck.mode);
+      settleAll();
+    } catch (err) {
+      if (!entry.aborted || this.activeDeployments.get(serial) === entry) {
+        this.clearDeploymentCache(serial);
+      }
+      settleAll(err);
+    }
   }
 
   private markVerified(serial: string, mode: DexVerificationMode): void {
@@ -170,15 +322,32 @@ export class DexDeployer {
     }
   }
 
-  private async verifyRemote(bridge: AdbBridge, serial: string): Promise<VerifyResult> {
+  private async verifyRemote(bridge: AdbBridge, serial: string, entry: ActiveDeployment): Promise<VerifyResult> {
+    const signal = entry.controller.signal;
+    this.ensureEntryActive(entry);
+
     // 1. Prefer strict SHA-256 verification via sha256sum
     let shaOut = '';
     let shaFailed = false;
     try {
-      shaOut = await bridge.executeShell(serial, `sha256sum ${this.deployment.remotePath} 2>/dev/null`);
-    } catch {
+      shaOut = await bridge.executeShell(
+        serial,
+        `sha256sum ${this.deployment.remotePath} 2>/dev/null`,
+        this.boundedTimeoutMs(entry),
+        false,
+        signal
+      );
+    } catch (err) {
+      if (entry.aborted || signal.aborted || isAbortError(err)) {
+        throw isAbortError(err) ? err : createAbortError('DEX deployment aborted');
+      }
+      const deadlineAt = this.effectiveDeadlineAt(entry);
+      if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+        throw createAbortError('DEX deployment deadline exceeded');
+      }
       shaFailed = true;
     }
+    this.ensureEntryActive(entry);
 
     if (this.deployment.requireSha256) {
       const nonEmptyLines = shaOut
@@ -206,7 +375,8 @@ export class DexDeployer {
     }
 
     // Determine whether sha256sum is genuinely unavailable before considering size fallback
-    const shaToolAvailable = await this.hasSha256Sum(bridge, serial);
+    const shaToolAvailable = await this.hasSha256Sum(bridge, serial, entry);
+    this.ensureEntryActive(entry);
     if (shaToolAvailable) {
       return {
         ok: false,
@@ -221,7 +391,14 @@ export class DexDeployer {
 
     // 2. Degraded fallback: strict single-integer byte-size check via `wc -c < <path>`
     try {
-      const sizeOut = await bridge.executeShell(serial, `wc -c < ${this.deployment.remotePath} 2>/dev/null`);
+      const sizeOut = await bridge.executeShell(
+        serial,
+        `wc -c < ${this.deployment.remotePath} 2>/dev/null`,
+        this.boundedTimeoutMs(entry),
+        false,
+        signal
+      );
+      this.ensureEntryActive(entry);
       const trimmed = sizeOut.trim();
       if (!/^\d+$/.test(trimmed)) {
         return { ok: false, mode: 'size_fallback', reason: 'size_malformed' };
@@ -230,16 +407,39 @@ export class DexDeployer {
         return { ok: false, mode: 'size_fallback', reason: 'size_mismatch' };
       }
       return { ok: true, mode: 'size_fallback' };
-    } catch {
+    } catch (err) {
+      if (entry.aborted || signal.aborted || isAbortError(err)) {
+        throw isAbortError(err) ? err : createAbortError('DEX deployment aborted');
+      }
+      const deadlineAt = this.effectiveDeadlineAt(entry);
+      if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+        throw createAbortError('DEX deployment deadline exceeded');
+      }
       return { ok: false, mode: 'size_fallback', reason: 'size_command_failed' };
     }
   }
 
-  private async hasSha256Sum(bridge: AdbBridge, serial: string): Promise<boolean> {
+  private async hasSha256Sum(bridge: AdbBridge, serial: string, entry: ActiveDeployment): Promise<boolean> {
+    const signal = entry.controller.signal;
+    this.ensureEntryActive(entry);
     try {
-      const out = await bridge.executeShell(serial, 'command -v sha256sum 2>/dev/null');
+      const out = await bridge.executeShell(
+        serial,
+        'command -v sha256sum 2>/dev/null',
+        this.boundedTimeoutMs(entry),
+        false,
+        signal
+      );
+      this.ensureEntryActive(entry);
       return out.trim().length > 0;
-    } catch {
+    } catch (err) {
+      if (entry.aborted || signal.aborted || isAbortError(err)) {
+        throw isAbortError(err) ? err : createAbortError('DEX deployment aborted');
+      }
+      const deadlineAt = this.effectiveDeadlineAt(entry);
+      if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+        throw createAbortError('DEX deployment deadline exceeded');
+      }
       return false;
     }
   }

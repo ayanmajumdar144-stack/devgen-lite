@@ -4238,4 +4238,240 @@ test('PR-B cancellation: AbortSignal cancels underlying ADB process, blocks fall
   }
 });
 
+test('PR-B Stage 0 DEX deployer cancellation: abort verification/deploy, lock safety, no false cache, and no fallback', async (t) => {
+  const rawPayload = Buffer.from('dex\n035\0stage0-cancel-test', 'ascii');
+  const payloadB64 = rawPayload.toString('base64');
+  const payloadSha = crypto.createHash('sha256').update(rawPayload).digest('hex');
+  const remotePath = '/data/local/tmp/devgen-stage0-cancel-test.dex';
+
+  t.after(() => {
+    InspectHelper.clearDeploymentCache();
+  });
+
+  // 1. Cancellation during remote DEX verification (sha256sum): aborts active subprocess, stops fallback/deploy, no cache
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payloadB64 });
+    const serial = 'dex-cancel-verify';
+    const commands: string[] = [];
+    const controller = new AbortController();
+    let shaAborted = false;
+    let resolveLateSha: ((out: string) => void) | undefined;
+    const bridge = {
+      executeShell: async (_s: string, cmd: string, _timeoutMs?: number, _sensitive?: boolean, signal?: AbortSignal) => {
+        commands.push(cmd);
+        if (cmd.startsWith(`sha256sum ${remotePath}`)) {
+          return new Promise<string>((resolve) => {
+            resolveLateSha = resolve;
+            signal?.addEventListener('abort', () => {
+              shaAborted = true;
+              // Even if late valid sha256sum output resolves after abort, cache must NOT be marked verified.
+              resolve(`${payloadSha}  ${remotePath}`);
+            }, { once: true });
+            setTimeout(() => controller.abort(createAbortError('verify aborted')), 25);
+          });
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+
+    await assert.rejects(
+      deployer.ensureDeployed(bridge, serial, { signal: controller.signal, deadlineAt: Date.now() + 1500 }),
+      (err: unknown) => isAbortError(err)
+    );
+    resolveLateSha?.(`${payloadSha}  ${remotePath}`);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(shaAborted, true, 'sha256sum subprocess must receive abort signal');
+    assert.deepEqual(commands, [`sha256sum ${remotePath} 2>/dev/null`], 'no follow-up command may start after abort');
+    assert.equal(deployer.getVerificationMode(serial), undefined, 'aborted verification must not populate cache');
+
+    // Subsequent call must actually re-verify (proves deployedSerials was not poisoned)
+    let secondShaCalls = 0;
+    const retryBridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd.startsWith(`sha256sum ${remotePath}`)) {
+          secondShaCalls++;
+          return `${payloadSha}  ${remotePath}`;
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+    await deployer.ensureDeployed(retryBridge, serial);
+    assert.equal(secondShaCalls, 1);
+    assert.equal(deployer.getVerificationMode(serial), 'sha256');
+  }
+
+  // 2. Cancellation during DEX deployment (base64 -d): aborts deploy, no post-check, no rm -f, no false cache
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payloadB64 });
+    const serial = 'dex-cancel-deploy';
+    const commands: string[] = [];
+    const controller = new AbortController();
+    let deployAborted = false;
+    const bridge = {
+      executeShell: async (_s: string, cmd: string, _timeoutMs?: number, _sensitive?: boolean, signal?: AbortSignal) => {
+        commands.push(cmd);
+        if (cmd.startsWith(`sha256sum ${remotePath}`)) return '';
+        if (cmd === 'command -v sha256sum 2>/dev/null') return '/system/bin/sha256sum';
+        if (cmd.includes('base64 -d')) {
+          return new Promise<string>((_resolve, reject) => {
+            signal?.addEventListener('abort', () => {
+              deployAborted = true;
+              reject(createAbortError('deploy aborted'));
+            }, { once: true });
+            setTimeout(() => controller.abort(createAbortError('deploy deadline')), 25);
+          });
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+
+    await assert.rejects(
+      deployer.ensureDeployed(bridge, serial, { signal: controller.signal, deadlineAt: Date.now() + 1500 }),
+      (err: unknown) => isAbortError(err)
+    );
+    assert.equal(deployAborted, true, 'active deploy command must receive abort signal');
+    assert.equal(commands.filter((c) => c.startsWith(`sha256sum ${remotePath}`)).length, 1, 'post-deploy verification must not start');
+    assert.equal(commands.some((c) => c === `rm -f ${remotePath}`), false, 'no extra cleanup command after abort');
+    assert.equal(deployer.getVerificationMode(serial), undefined, 'aborted deploy must not populate cache');
+  }
+
+  // 3a. Concurrent callers: aborting starter caller must NOT cancel an independent waiting caller
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payloadB64 });
+    const serial = 'dex-lock-safe-a';
+    const c1 = new AbortController();
+    let sharedSignalAborted = false;
+    let verifyCalls = 0;
+    let releaseVerify: (() => void) | undefined;
+    const bridge = {
+      executeShell: async (_s: string, cmd: string, _timeoutMs?: number, _sensitive?: boolean, signal?: AbortSignal) => {
+        if (cmd.startsWith(`sha256sum ${remotePath}`)) {
+          verifyCalls++;
+          signal?.addEventListener('abort', () => { sharedSignalAborted = true; }, { once: true });
+          await new Promise<void>((resolve) => { releaseVerify = resolve; });
+          return `${payloadSha}  ${remotePath}`;
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+
+    const p1 = deployer.ensureDeployed(bridge, serial, { signal: c1.signal, deadlineAt: Date.now() + 5000 });
+    const p2 = deployer.ensureDeployed(bridge, serial);
+    c1.abort(createAbortError('caller 1 cancelled'));
+
+    await assert.rejects(p1, (err: unknown) => isAbortError(err));
+    assert.equal(sharedSignalAborted, false, 'shared deployment must stay alive while caller 2 is waiting');
+    releaseVerify?.();
+    await p2;
+    assert.equal(verifyCalls, 1, 'concurrent callers must share a single deployment');
+    assert.equal(deployer.getVerificationMode(serial), 'sha256');
+  }
+
+  // 3b. Concurrent callers: expiring secondary caller must NOT cancel an independent starter caller
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payloadB64 });
+    const serial = 'dex-lock-safe-b';
+    let sharedSignalAborted = false;
+    let releaseVerify: (() => void) | undefined;
+    const bridge = {
+      executeShell: async (_s: string, cmd: string, _timeoutMs?: number, _sensitive?: boolean, signal?: AbortSignal) => {
+        if (cmd.startsWith(`sha256sum ${remotePath}`)) {
+          signal?.addEventListener('abort', () => { sharedSignalAborted = true; }, { once: true });
+          await new Promise<void>((resolve) => { releaseVerify = resolve; });
+          return `${payloadSha}  ${remotePath}`;
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+
+    const p1 = deployer.ensureDeployed(bridge, serial);
+    const p2 = deployer.ensureDeployed(bridge, serial, { deadlineAt: Date.now() + 30 });
+    await assert.rejects(p2, (err: unknown) => isAbortError(err));
+    assert.equal(sharedSignalAborted, false, 'expiring secondary caller must not abort starter caller');
+    releaseVerify?.();
+    await p1;
+    assert.equal(deployer.getVerificationMode(serial), 'sha256');
+  }
+
+  // 3c. New caller arriving while an aborted deployment is still unwinding succeeds without cache loss
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payloadB64 });
+    const serial = 'dex-lock-unwind';
+    const c1 = new AbortController();
+    let callNum = 0;
+    let releaseAborted: (() => void) | undefined;
+    const bridge = {
+      executeShell: async (_s: string, cmd: string, _timeoutMs?: number, _sensitive?: boolean, signal?: AbortSignal) => {
+        if (cmd.startsWith(`sha256sum ${remotePath}`)) {
+          callNum++;
+          if (callNum === 1) {
+            return new Promise<string>((resolve) => {
+              releaseAborted = () => resolve('');
+              signal?.addEventListener('abort', () => {
+                // Delay unwinding until caller 3 finishes
+              }, { once: true });
+            });
+          }
+          return `${payloadSha}  ${remotePath}`;
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+
+    const p1 = deployer.ensureDeployed(bridge, serial, { signal: c1.signal });
+    c1.abort(createAbortError('caller 1 aborted'));
+    await assert.rejects(p1, (err: unknown) => isAbortError(err));
+
+    // Caller 3 starts and finishes while call 1 is still unwinding
+    await deployer.ensureDeployed(bridge, serial);
+    assert.equal(deployer.getVerificationMode(serial), 'sha256');
+
+    // Now let call 1 unwind; it must NOT clear caller 3's verified cache
+    releaseAborted?.();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(deployer.getVerificationMode(serial), 'sha256', 'unwinding aborted deployment must not clear newer cache');
+  }
+
+  // 4. End-to-end Stage 0 AdbBridge.dumpUiHierarchy() -> InspectHelper -> DexDeployer cancellation (no fallback)
+  {
+    const serial = 'stage0-e2e-cancel';
+    InspectHelper.clearDeploymentCache(serial);
+    const b = new AdbBridge();
+    const commands: string[] = [];
+    const controller = new AbortController();
+    let shaAborted = false;
+    let snapshotCalled = false;
+    b.executeShell = async (_s, cmd, _timeoutMs, _sensitive, signal) => {
+      commands.push(cmd);
+      if (cmd.startsWith('sha256sum /data/local/tmp/devgen-lite-inspect.dex')) {
+        return new Promise<string>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            shaAborted = true;
+            reject(createAbortError('stage0 sha256sum aborted'));
+          }, { once: true });
+          setTimeout(() => controller.abort(createAbortError('stage0 deadline')), 25);
+        });
+      }
+      return '';
+    };
+
+    await assert.rejects(
+      b.dumpUiHierarchy(serial, {
+        forceFresh: true,
+        signal: controller.signal,
+        deadlineAt: Date.now() + 1500,
+        onSnapshot: () => { snapshotCalled = true; },
+      }),
+      (err: unknown) => isAbortError(err)
+    );
+    assert.equal(shaAborted, true, 'DexDeployer sha256sum inside Stage 0 must receive abort signal');
+    assert.deepEqual(
+      commands,
+      ['sha256sum /data/local/tmp/devgen-lite-inspect.dex 2>/dev/null'],
+      'no deploy, DevGenInspect, uiautomator, or rm -f command may start after Stage 0 deployment abort'
+    );
+    assert.equal(snapshotCalled, false);
+  }
+});
+
 

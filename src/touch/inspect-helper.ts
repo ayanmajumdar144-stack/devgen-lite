@@ -36,7 +36,7 @@ export class InspectHelper {
     };
 
     ensureActive();
-    await deployer.ensureDeployed(bridge, serial);
+    await deployer.ensureDeployed(bridge, serial, { signal, deadlineAt });
     ensureActive();
 
     const cmd = `CLASSPATH=${REMOTE_INSPECT_DEX_PATH} app_process /data/local/tmp devgen.DevGenInspect`;
