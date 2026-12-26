@@ -3,7 +3,11 @@ export interface HierarchySnapshot {
   serial: string;
   xml: string;
   timestamp: number;
-  /** True when editable/focused input text attributes in `xml` have been replaced with redaction markers. */
+  /**
+   * True when password/editable/focused input attributes (and, for TouchEngine verification snapshots,
+   * exact matches of the injected payload in `text`/`content-desc`) have been replaced with redaction
+   * markers. Unrelated non-input UI text is preserved.
+   */
   redacted?: boolean;
 }
 

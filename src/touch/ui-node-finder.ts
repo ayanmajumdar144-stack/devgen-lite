@@ -573,11 +573,35 @@ export class UiNodeFinder {
    * Masks non-empty `text` and `content-desc` attributes on password, editable, and modern
    * focused text-entry nodes so hierarchy snapshots and summaries cannot expose user-entered,
    * password, or distinct content-desc strings.
+   *
+   * When `redactValues` is provided, also masks `text` and `content-desc` attributes on any node
+   * whose XML-decoded, NFC-normalized value exactly equals a non-empty, non-whitespace-only entry
+   * (protecting against unfocused TextView nodes mirroring injected input). Unrelated labels,
+   * headers, and buttons are preserved.
    */
-  static redactInputFieldText(xml: string, replacement: string = '[REDACTED]'): string {
+  static redactInputFieldText(
+    xml: string,
+    replacement: string = '[REDACTED]',
+    redactValues?: readonly string[]
+  ): string {
     if (!xml) return xml;
+    const normalizedTargets = new Set<string>();
+    if (redactValues) {
+      for (const raw of redactValues) {
+        if (typeof raw !== 'string') continue;
+        const canonical = raw.replace(/\u00A0/g, ' ').normalize('NFC');
+        if (canonical.trim().length === 0) continue;
+        normalizedTargets.add(canonical);
+      }
+    }
+    const matchesExactTarget = (rawAttrValue: string): boolean => {
+      if (normalizedTargets.size === 0 || rawAttrValue.length === 0) return false;
+      const decoded = decodeXmlEntities(rawAttrValue).normalize('NFC');
+      if (decoded.trim().length === 0) return false;
+      return normalizedTargets.has(decoded);
+    };
     const readAttr = (attrs: string, name: string): { quote: string; value: string } | undefined => {
-      const m = new RegExp(`\\b${name}=("([^"]*)"|'([^']*)')`).exec(attrs);
+      const m = new RegExp(`(?:^|\\s)${name}=("([^"]*)"|'([^']*)')`).exec(attrs);
       if (!m) return undefined;
       return m[2] !== undefined ? { quote: '"', value: m[2] } : { quote: "'", value: m[3] };
     };
@@ -595,18 +619,23 @@ export class UiNodeFinder {
       const cls = readAttr(attrs, 'class')?.value || '';
       const isPassword = readAttr(attrs, 'password')?.value === 'true';
       const isSensitiveNode = isPassword || TEXT_INPUT_CLASS_REGEX.test(cls) || isModernFocusedText(attrs);
-      if (!isSensitiveNode) return full;
+      const textAttr = readAttr(attrs, 'text');
+      const descAttr = readAttr(attrs, 'content-desc');
+      const redactText = Boolean(textAttr && textAttr.value && (isSensitiveNode || matchesExactTarget(textAttr.value)));
+      const redactDesc = Boolean(descAttr && descAttr.value && (isSensitiveNode || matchesExactTarget(descAttr.value)));
+      if (!redactText && !redactDesc) return full;
 
       let updated = attrs;
-      const textAttr = readAttr(attrs, 'text');
-      if (textAttr && textAttr.value) {
-        updated = updated.replace(/\btext=("[^"]*"|'[^']*')/, `text=${textAttr.quote}${replacement}${textAttr.quote}`);
-      }
-      const descAttr = readAttr(attrs, 'content-desc');
-      if (descAttr && descAttr.value) {
+      if (redactText && textAttr) {
         updated = updated.replace(
-          /\bcontent-desc=("[^"]*"|'[^']*')/,
-          `content-desc=${descAttr.quote}${replacement}${descAttr.quote}`
+          /(^|\s)text=("[^"]*"|'[^']*')/,
+          (_m, prefix: string) => `${prefix}text=${textAttr.quote}${replacement}${textAttr.quote}`
+        );
+      }
+      if (redactDesc && descAttr) {
+        updated = updated.replace(
+          /(^|\s)content-desc=("[^"]*"|'[^']*')/,
+          (_m, prefix: string) => `${prefix}content-desc=${descAttr.quote}${replacement}${descAttr.quote}`
         );
       }
       return `<node${updated}${close}`;

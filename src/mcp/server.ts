@@ -622,6 +622,7 @@ export class DevGenLiteMcpServer implements ServerContext {
     options: {
       baselineXml?: string;
       initialSnapshot?: HierarchySnapshot;
+      redactValues?: readonly string[];
       targetPackage?: string;
       settleTimeoutMs?: number;
     } = {}
@@ -633,6 +634,7 @@ export class DevGenLiteMcpServer implements ServerContext {
         settle: true,
         changedSince: options.baselineXml,
         initialSnapshot: options.initialSnapshot,
+        redactValues: options.redactValues,
         maxWaitMs: options.settleTimeoutMs,
       })
       .catch(() => undefined);
