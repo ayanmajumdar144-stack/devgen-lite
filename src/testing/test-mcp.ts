@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -39,6 +40,16 @@ async function main(): Promise<void> {
 
   try {
     await client.connect(transport, options);
+    const expectedManifest = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as {
+      version: string;
+    };
+    const serverInfo = client.getServerVersion();
+    assert.equal(serverInfo?.name, 'devgen-lite-mcp-server', 'Server handshake name must match.');
+    assert.equal(
+      serverInfo?.version,
+      expectedManifest.version,
+      'Server handshake version must match package.json.'
+    );
     const tools = [];
     let cursor: string | undefined;
     do {
@@ -48,7 +59,7 @@ async function main(): Promise<void> {
     } while (cursor);
     assert.deepEqual(tools.map(tool => tool.name).sort(), [...EXPECTED_TOOLS].sort(),
       'tools/list must match the pinned 7-tool catalogue without duplicates.');
-    console.log('Handshake and exact 7-tool catalogue verified.');
+    console.log(`Handshake (${serverInfo.name}@${serverInfo.version}) and exact 7-tool catalogue verified.`);
     if (protocolOnly) {
       console.log('Protocol-only verification passed. No tools/call requests were sent.');
       return;

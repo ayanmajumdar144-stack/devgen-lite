@@ -20,7 +20,7 @@ import {
   isAbortError,
   parseShellV2Feature,
 } from '../device/adb-bridge.js';
-import { DevGenLiteMcpServer } from '../mcp/server.js';
+import { DevGenLiteMcpServer, MCP_SERVER_VERSION } from '../mcp/server.js';
 import { assertTestRequestAllowed, OBSERVATION_TOOLS } from './mcp-test-policy.js';
 import { INTERACTION_SMOKE_REQUESTS, OBSERVATION_SMOKE_REQUESTS } from './mcp-smoke-plan.js';
 import { FrictionLogger } from '../mcp/friction-logger.js';
@@ -1208,6 +1208,12 @@ test('real stdio handshake and tool catalogue work without ADB or device tool ca
     timeout: 15000,
     maxBuffer: 2 * 1024 * 1024,
   });
+  const manifest = JSON.parse(fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as {
+    version: string;
+  };
+  assert.equal(MCP_SERVER_VERSION, manifest.version, 'MCP_SERVER_VERSION must match package.json.');
+  assert.equal(MCP_SERVER_VERSION, '1.0.1', 'MCP server version must report 1.0.1.');
+  assert.match(stdout, new RegExp(`Handshake \\(devgen-lite-mcp-server@${manifest.version.replaceAll('.', '\\.')}\\)`));
   assert.match(stdout, /Protocol-only verification passed/);
   assert.match(stdout, /No tools\/call requests were sent/);
   assert.ok(fs.existsSync(path.join(repository, 'dist', 'mcp', 'index.js')));
