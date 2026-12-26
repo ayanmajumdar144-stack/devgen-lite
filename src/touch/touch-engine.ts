@@ -647,9 +647,9 @@ export class TouchEngine {
     const useCleanRoom =
       requiresClipboardPaste && cleanRoomTargetActive && options.useCleanRoomClipboard !== false;
     if (requiresClipboardPaste && cleanRoomRequested && !cleanRoomTargetActive) {
-      throw new ClipboardHelperError(
-        'CLEAN_ROOM_TARGET_INACTIVE',
-        'Clean-room clipboard target is not active.'
+      throw new TextInputError(
+        'CLIPBOARD_HELPER_FAILED',
+        'Clean-room clipboard target is inactive; no paste was dispatched.'
       );
     }
     const cleanRoomSnapshot: CleanRoomDexArtifact | undefined =
@@ -662,7 +662,17 @@ export class TouchEngine {
 
     if (useCleanRoom) {
       // Preflight validation runs strictly before ensureSerial() or any ADB/cache interaction.
-      ClipboardHelper.validateCleanRoomArtifact(cleanRoomSnapshot);
+      try {
+        ClipboardHelper.validateCleanRoomArtifact(cleanRoomSnapshot);
+      } catch (err) {
+        if (err instanceof ClipboardHelperError) {
+          throw new TextInputError(
+            'CLIPBOARD_HELPER_FAILED',
+            'Clean-room clipboard validation failed; no paste was dispatched.'
+          );
+        }
+        throw err;
+      }
     }
 
     const activeSerial = await this.ensureSerial(targetSerial);
@@ -735,7 +745,19 @@ export class TouchEngine {
               clipboardCleanupDetail: recoveryDetail,
             });
           }
+          if (nonce) {
+            throw new TextInputError(
+              'CLIPBOARD_HELPER_FAILED',
+              'Clean-room clipboard helper failed before paste; no paste was dispatched.'
+            );
+          }
           throw err;
+        }
+        if (nonce) {
+          throw new TextInputError(
+            'CLIPBOARD_HELPER_FAILED',
+            'Clean-room clipboard helper failed before paste; no paste was dispatched.'
+          );
         }
         throw new Error(
           `Failed to inject text via clipboard: clipboard helper execution failed (${normalizedText.length} chars).`
@@ -759,6 +781,27 @@ export class TouchEngine {
           }
           throw pasteErr;
         }
+      } else if (nonce) {
+        // A missing success marker is ambiguous: never paste, and attempt nonce-guarded recovery.
+        let recoveryDetail: ClipboardCleanupDetail;
+        try {
+          recoveryDetail = await ClipboardHelper.recoverAfterAmbiguousSet(
+            this.bridge,
+            activeSerial,
+            nonce,
+            cleanRoomSnapshot
+          );
+        } catch {
+          recoveryDetail = { status: 'UNCONFIRMED', reason: 'AMBIGUOUS_WRITE' };
+        }
+        throw new TextInputError(
+          'AMBIGUOUS_SET',
+          'Clean-room clipboard write was not confirmed; paste was not dispatched.',
+          {
+            clipboardCleanup: recoveryDetail.status,
+            clipboardCleanupDetail: recoveryDetail,
+          }
+        );
       } else {
         throw new Error(
           `Failed to inject text via clipboard: devgen-lite-clip helper could not set device clipboard (${normalizedText.length} chars).`

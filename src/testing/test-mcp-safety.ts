@@ -2844,7 +2844,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         useCleanRoomClipboard: true,
         cleanRoomDex: dexV1,
       }),
-      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'CLEAN_ROOM_TARGET_INACTIVE'
+      (err: unknown) => err instanceof TextInputError && err.code === 'CLIPBOARD_HELPER_FAILED'
     );
     await assert.rejects(
       engine.inputText(`বাংলা ${SENTINEL}`, {
@@ -2852,7 +2852,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         dismissKeyboard: false,
         useCleanRoomClipboard: true,
       }),
-      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'CLEAN_ROOM_TARGET_INACTIVE'
+      (err: unknown) => err instanceof TextInputError && err.code === 'CLIPBOARD_HELPER_FAILED'
     );
     assert.equal(resolveCalls, 0);
     assert.equal(invalidateCalls, 0);
@@ -4780,3 +4780,147 @@ test('Gate 4 Task 1: per-invocation CSPRNG temp dump paths isolate concurrent du
 });
 
 
+
+
+test('Gate 4 Task 3: clean-room clipboard failures normalize to safe TextInputError and never paste', async (t) => {
+  const originalTarget = ClipboardHelper.isCleanRoomTargetActive;
+  const originalValidate = ClipboardHelper.validateCleanRoomArtifact;
+  const originalSetStdin = ClipboardHelper.setClipboardWithStdin;
+  const originalRecover = ClipboardHelper.recoverAfterAmbiguousSet;
+  t.after(() => {
+    ClipboardHelper.isCleanRoomTargetActive = originalTarget;
+    ClipboardHelper.validateCleanRoomArtifact = originalValidate;
+    ClipboardHelper.setClipboardWithStdin = originalSetStdin;
+    ClipboardHelper.recoverAfterAmbiguousSet = originalRecover;
+  });
+
+  ClipboardHelper.isCleanRoomTargetActive = () => true;
+  ClipboardHelper.validateCleanRoomArtifact = () => {};
+  const sentinel = 'TASK3_SYNTHETIC_ERROR_SENTINEL';
+  const makeBridge = () => {
+    const commands: string[] = [];
+    let resolveCalls = 0;
+    const bridge = {
+      resolveActiveSerial: async () => { resolveCalls++; return 'task3-serial'; },
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_serial: string, command: string) => { commands.push(command); return ''; },
+    } as unknown as AdbBridge;
+    return { bridge, commands, getResolveCalls: () => resolveCalls };
+  };
+
+  // Validation failures are sanitized before serial resolution or any ADB/cache interaction.
+  {
+    const { bridge, commands, getResolveCalls } = makeBridge();
+    ClipboardHelper.validateCleanRoomArtifact = () => {
+      throw new ClipboardHelperError('DEX_INTEGRITY_FAILED', `raw validation detail ${sentinel}`);
+    };
+    await assert.rejects(
+      new TouchEngine(bridge).inputText('বাংলা task3-preflight', {
+        verifyDelivery: false,
+        dismissKeyboard: false,
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof TextInputError);
+        assert.equal(err.code, 'CLIPBOARD_HELPER_FAILED');
+        assert.equal(err.message, 'Clean-room clipboard validation failed; no paste was dispatched.');
+        assert.equal(util.inspect(err).includes(sentinel), false);
+        return true;
+      }
+    );
+    assert.equal(getResolveCalls(), 0);
+    assert.deepEqual(commands, []);
+  }
+
+  // A typed clean-room helper error other than HELPER_EXECUTION_FAILED is still normalized.
+  {
+    const { bridge, commands } = makeBridge();
+    ClipboardHelper.validateCleanRoomArtifact = () => {};
+    ClipboardHelper.setClipboardWithStdin = async () => {
+      throw new ClipboardHelperError('INVOKE_FAILED', `raw invoke detail ${sentinel}`);
+    };
+    await assert.rejects(
+      new TouchEngine(bridge).inputText('বাংলা task3-helper-error', {
+        verifyDelivery: false,
+        dismissKeyboard: false,
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof TextInputError);
+        assert.equal(err.code, 'CLIPBOARD_HELPER_FAILED');
+        assert.equal(err.message, 'Clean-room clipboard helper failed before paste; no paste was dispatched.');
+        assert.equal(util.inspect(err).includes(sentinel), false);
+        return true;
+      }
+    );
+    assert.equal(commands.includes('input keyevent 279'), false);
+  }
+
+  // An unconfirmed helper execution error retains the ambiguous-SET recovery lifecycle.
+  {
+    const { bridge, commands } = makeBridge();
+    let recoveryCalls = 0;
+    ClipboardHelper.setClipboardWithStdin = async () => {
+      throw new ClipboardHelperError('HELPER_EXECUTION_FAILED', 'Clipboard helper execution failed.');
+    };
+    ClipboardHelper.recoverAfterAmbiguousSet = async () => {
+      recoveryCalls++;
+      return { status: 'UNCONFIRMED', reason: 'AMBIGUOUS_WRITE' };
+    };
+    await assert.rejects(
+      new TouchEngine(bridge).inputText('বাংলা task3-ambiguous', {
+        verifyDelivery: false,
+        dismissKeyboard: false,
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof TextInputError);
+        assert.equal(err.code, 'AMBIGUOUS_SET');
+        assert.equal(err.clipboardCleanup, 'UNCONFIRMED');
+        assert.equal(err.clipboardCleanupDetail?.reason, 'AMBIGUOUS_WRITE');
+        return true;
+      }
+    );
+    assert.equal(recoveryCalls, 1);
+    assert.equal(commands.includes('input keyevent 279'), false);
+  }
+
+  // A false/missing success marker is ambiguous too: recover, never paste.
+  {
+    const { bridge, commands } = makeBridge();
+    let recoveryCalls = 0;
+    ClipboardHelper.setClipboardWithStdin = async () => false;
+    ClipboardHelper.recoverAfterAmbiguousSet = async () => {
+      recoveryCalls++;
+      return { status: 'UNCONFIRMED', reason: 'AMBIGUOUS_WRITE' };
+    };
+    await assert.rejects(
+      new TouchEngine(bridge).inputText('বাংলা task3-false-result', {
+        verifyDelivery: false,
+        dismissKeyboard: false,
+      }),
+      (err: unknown) => err instanceof TextInputError && err.code === 'AMBIGUOUS_SET'
+    );
+    assert.equal(recoveryCalls, 1);
+    assert.equal(commands.includes('input keyevent 279'), false);
+  }
+
+  // Explicit shell_v2 unavailability remains distinguishable as UNSUPPORTED.
+  {
+    const { bridge, commands } = makeBridge();
+    ClipboardHelper.setClipboardWithStdin = async () => {
+      throw new ClipboardHelperError('HELPER_EXECUTION_FAILED', SHELL_V2_UNAVAILABLE_MESSAGE);
+    };
+    await assert.rejects(
+      new TouchEngine(bridge).inputText('বাংলা task3-shell-v2', {
+        verifyDelivery: false,
+        dismissKeyboard: false,
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof TextInputError);
+        assert.equal(err.code, 'CLIPBOARD_HELPER_FAILED');
+        assert.equal(err.clipboardCleanup, 'UNSUPPORTED');
+        assert.equal(err.clipboardCleanupDetail?.reason, 'SHELL_V2_UNAVAILABLE');
+        return true;
+      }
+    );
+    assert.equal(commands.includes('input keyevent 279'), false);
+  }
+});
