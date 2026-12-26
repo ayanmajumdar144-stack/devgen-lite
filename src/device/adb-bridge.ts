@@ -292,14 +292,20 @@ export async function executeShellV2Process(
     timeoutMs: number;
     sensitive?: boolean;
     maxBytes?: number;
+    signal?: AbortSignal;
     onUnreachable?: () => void;
   }
 ): Promise<ShellExecutionResult> {
   const timeout = options.timeoutMs;
   const sensitive = options.sensitive ?? false;
   const maxBytes = options.maxBytes ?? 10 * 1024 * 1024;
+  const signal = options.signal;
   const label = sensitive ? 'sensitive payload omitted' : args.join(' ');
   const payload = typeof stdinData === 'string' ? Buffer.from(stdinData, 'utf8') : stdinData;
+
+  if (signal?.aborted) {
+    throw createAbortError(`ADB command aborted [${label}]`);
+  }
 
   return new Promise((resolve, reject) => {
     const stdoutChunks: Buffer[] = [];
@@ -329,13 +335,25 @@ export async function executeShellV2Process(
       }
     };
 
+    const onAbort = () => {
+      terminateProcess();
+      finish(createAbortError(`ADB command aborted [${label}]`));
+    };
+
     const finish = (err?: Error, result?: ShellExecutionResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
       if (err) reject(err);
       else resolve(result!);
     };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     const timer = setTimeout(() => {
       terminateProcess();
@@ -487,13 +505,24 @@ export class AdbBridge {
    * Checks and caches whether the target device daemon advertises `shell_v2`.
    * Probe transport errors are not cached as permanent incapability.
    */
-  async supportsShellV2(serial: string): Promise<boolean> {
+  async supportsShellV2(
+    serial: string,
+    options?: { timeoutMs?: number; signal?: AbortSignal }
+  ): Promise<boolean> {
     if (!serial) throw new Error('Target device serial is required to check ADB shell_v2 capability.');
+    if (options?.signal?.aborted) {
+      throw createAbortError('ADB shell_v2 capability check aborted');
+    }
     const cached = this.shellV2Cache.get(serial);
     if (cached !== undefined) {
       return cached;
     }
-    const featuresOut = await this.exec(['-s', serial, 'features'], 5000, true);
+    if (options?.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) {
+      const budgetMs = Number.isFinite(options.timeoutMs) ? Math.max(0, Math.trunc(options.timeoutMs)) : 0;
+      throw new Error(`ADB command timed out after ${budgetMs}ms [sensitive payload omitted]`);
+    }
+    const probeTimeout = options?.timeoutMs !== undefined ? Math.min(5000, options.timeoutMs) : 5000;
+    const featuresOut = await this.exec(['-s', serial, 'features'], probeTimeout, true, options?.signal);
     const supported = parseShellV2Feature(featuresOut);
     this.shellV2Cache.set(serial, supported);
     return supported;
@@ -509,18 +538,40 @@ export class AdbBridge {
     command: string,
     stdinData: Buffer | string,
     timeoutMs?: number,
-    sensitive = false
+    sensitive = false,
+    signal?: AbortSignal
   ): Promise<ShellExecutionResult> {
     if (!serial) throw new Error('Target device serial is required to execute ADB shell -T command.');
-    const hasShellV2 = await this.supportsShellV2(serial);
+    if (signal?.aborted) {
+      throw createAbortError(`ADB command aborted [${sensitive ? 'sensitive payload omitted' : command}]`);
+    }
+    if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+      const budgetMs = Number.isFinite(timeoutMs) ? Math.max(0, Math.trunc(timeoutMs)) : 0;
+      const label = sensitive ? 'sensitive payload omitted' : buildShellV2StdinArgs(serial, command).join(' ');
+      throw new Error(`ADB command timed out after ${budgetMs}ms [${label}]`);
+    }
+    const startedAt = Date.now();
+    const hasShellV2 = await this.supportsShellV2(serial, {
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(signal ? { signal } : {}),
+    });
     if (!hasShellV2) {
       throw new Error(SHELL_V2_UNAVAILABLE_MESSAGE);
     }
-    const timeout = timeoutMs || this.defaultTimeoutMs;
+    if (signal?.aborted) {
+      throw createAbortError(`ADB command aborted [${sensitive ? 'sensitive payload omitted' : command}]`);
+    }
+    const remaining = timeoutMs !== undefined ? timeoutMs - (Date.now() - startedAt) : undefined;
+    if (remaining !== undefined && remaining <= 0) {
+      const label = sensitive ? 'sensitive payload omitted' : buildShellV2StdinArgs(serial, command).join(' ');
+      throw new Error(`ADB command timed out after ${timeoutMs}ms [${label}]`);
+    }
+    const timeout = remaining !== undefined ? remaining : this.defaultTimeoutMs;
     const args = buildShellV2StdinArgs(serial, command);
     return executeShellV2Process(this.adbPath, args, stdinData, {
       timeoutMs: timeout,
       sensitive,
+      ...(signal ? { signal } : {}),
       onUnreachable: () => this.clearDeviceCaches(),
     });
   }

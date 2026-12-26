@@ -6,8 +6,13 @@
  */
 
 import crypto from 'node:crypto';
-import { AdbBridge, SHELL_V2_UNAVAILABLE_MESSAGE, type ShellExecutionResult } from '../device/adb-bridge.js';
-import { DexDeployer, DexDeploymentError } from './dex-deployer.js';
+import {
+  AdbBridge,
+  SHELL_V2_UNAVAILABLE_MESSAGE,
+  isAbortError,
+  type ShellExecutionResult,
+} from '../device/adb-bridge.js';
+import { DexDeployer, DexDeploymentError, type DexEnsureOptions } from './dex-deployer.js';
 import { CLEAN_ROOM_CLIP_DEX_BASE64 } from './clean-room-clip-dex.js';
 import type {
   ClipboardClearStatus,
@@ -78,6 +83,22 @@ export class ClipboardHelperError extends Error {
 
 const SANITIZED_ADB_TIMEOUT_REGEX = /^ADB command timed out after \d+ms \[sensitive payload omitted\]$/;
 const SANITIZED_ADB_FAILURE_REGEX = /^ADB command failed \[sensitive payload omitted\](?: \(code (?:\d+|E[A-Z]+)\))?$/;
+
+/** Per-invocation timeout for clean-room `DevGenClip set <nonce>` over `shell_v2`. */
+const CLEAN_ROOM_SET_TIMEOUT_MS = 8_000;
+/** Shared wall-clock budget for ambiguous-`SET` recovery (`ps -ef` + deploy if needed + best-effort `clear`). */
+const CLEAN_ROOM_RECOVERY_BUDGET_MS = 8_000;
+/** Cap for the `ps -ef` probe inside ambiguous-`SET` recovery. */
+const CLEAN_ROOM_RECOVERY_PS_TIMEOUT_MS = 3_000;
+/** Minimum remaining budget required before starting a new recovery subprocess. */
+const CLEAN_ROOM_MIN_STEP_BUDGET_MS = 250;
+
+export interface ClipboardBudgetOptions {
+  /** Optional wall-clock deadline (epoch ms). Standalone `clear` keeps inherited 15s when omitted. */
+  deadlineAt?: number;
+  /** Optional cancellation signal propagated into `DexDeployer` and `shell_v2` calls. */
+  signal?: AbortSignal;
+}
 
 /**
  * Precompiled Android DEX binary of devgen.DevGenClip (DEX 035, 2,948 B).
@@ -244,11 +265,15 @@ function getOrCreateCleanRoomDeployer(validated: ValidatedCleanRoomArtifact): De
 async function ensureDeployerSafe(
   targetDeployer: DexDeployer,
   bridge: AdbBridge,
-  serial: string
+  serial: string,
+  options?: DexEnsureOptions
 ): Promise<void> {
   try {
-    await targetDeployer.ensureDeployed(bridge, serial);
+    await targetDeployer.ensureDeployed(bridge, serial, options);
   } catch (err) {
+    if (isAbortError(err)) {
+      throw err;
+    }
     if (err instanceof DexDeploymentError && err.code === 'DEX_INTEGRITY_FAILED') {
       throw new ClipboardHelperError('DEX_INTEGRITY_FAILED', err.message);
     }
@@ -265,7 +290,8 @@ async function setClipboardWithStdinWithAllowlist(
   serial: string,
   nonce: string,
   artifact: CleanRoomDexArtifact | undefined,
-  allowlist: readonly string[]
+  allowlist: readonly string[],
+  options?: ClipboardBudgetOptions
 ): Promise<boolean> {
   if (!ClipboardHelper.isValidNonce(nonce)) {
     throw new ClipboardHelperError('INVALID_ARGS', 'Clipboard nonce must be 32 lowercase hex characters.');
@@ -288,11 +314,22 @@ async function setClipboardWithStdinWithAllowlist(
 
   const validated = validateCleanRoomArtifactWithAllowlist(artifact, allowlist);
   const targetDeployer = getOrCreateCleanRoomDeployer(validated);
-  await ensureDeployerSafe(targetDeployer, bridge, serial);
+  const dexOptions = options ? { deadlineAt: options.deadlineAt, signal: options.signal } : undefined;
+  await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions);
 
   const cmd = `CLASSPATH=${validated.remotePath} app_process /data/local/tmp devgen.DevGenClip set ${nonce}`;
+  const setTimeoutMs = options?.deadlineAt !== undefined
+    ? Math.max(1, Math.min(CLEAN_ROOM_SET_TIMEOUT_MS, options.deadlineAt - Date.now()))
+    : CLEAN_ROOM_SET_TIMEOUT_MS;
   try {
-    const result = await bridge.executeShellWithStdinResult(serial, cmd, b64Payload, undefined, true);
+    const result = await bridge.executeShellWithStdinResult(
+      serial,
+      cmd,
+      b64Payload,
+      setTimeoutMs,
+      true,
+      options?.signal
+    );
     return validateSetResult(result, serial, targetDeployer);
   } catch (err) {
     throw toSanitizedExecutionError(err, serial, targetDeployer);
@@ -492,17 +529,28 @@ async function clearClipboardDetailWithAllowlist(
   serial: string,
   nonce: string,
   artifact: CleanRoomDexArtifact | undefined,
-  allowlist: readonly string[]
+  allowlist: readonly string[],
+  options?: ClipboardBudgetOptions
 ): Promise<ClipboardCleanupDetail> {
   if (!ClipboardHelper.isValidNonce(nonce)) {
     throw new ClipboardHelperError('INVALID_ARGS', 'Clipboard nonce must be 32 lowercase hex characters.');
   }
 
+  const hasBudget = options?.deadlineAt !== undefined;
+  const remainingMs = () => (options?.deadlineAt !== undefined ? options.deadlineAt - Date.now() : Infinity);
+  if (options?.signal?.aborted || (hasBudget && remainingMs() < CLEAN_ROOM_MIN_STEP_BUDGET_MS)) {
+    return { status: 'UNCONFIRMED', reason: 'TIMEOUT' };
+  }
+
   const validated = validateCleanRoomArtifactWithAllowlist(artifact, allowlist);
   const targetDeployer = getOrCreateCleanRoomDeployer(validated);
   try {
-    await ensureDeployerSafe(targetDeployer, bridge, serial);
+    const dexOptions = options ? { deadlineAt: options.deadlineAt, signal: options.signal } : undefined;
+    await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions);
   } catch (err) {
+    if (isAbortError(err) || options?.signal?.aborted || (hasBudget && remainingMs() <= 0)) {
+      return { status: 'UNCONFIRMED', reason: 'TIMEOUT' };
+    }
     if (err instanceof ClipboardHelperError && err.code === 'DEX_INTEGRITY_FAILED') {
       return { status: 'FAILED', reason: 'DEX_MISSING_OR_CORRUPT' };
     }
@@ -513,10 +561,23 @@ async function clearClipboardDetailWithAllowlist(
     return { status: 'FAILED', reason: 'DEX_MISSING_OR_CORRUPT' };
   }
 
+  if (options?.signal?.aborted || (hasBudget && remainingMs() < CLEAN_ROOM_MIN_STEP_BUDGET_MS)) {
+    return { status: 'UNCONFIRMED', reason: 'TIMEOUT' };
+  }
+
   const cmd = `CLASSPATH=${validated.remotePath} app_process /data/local/tmp devgen.DevGenClip clear ${nonce}`;
+  // Standalone clear keeps timeoutMs = undefined (inherited 15,000 ms) unless caller supplied deadlineAt.
+  const clearTimeoutMs = hasBudget ? Math.max(1, remainingMs()) : undefined;
   try {
     // Owner decision: require shell_v2 for structured cleanup (no weaker transport fallback).
-    const result = await bridge.executeShellWithStdinResult(serial, cmd, Buffer.alloc(0), undefined, true);
+    const result = await bridge.executeShellWithStdinResult(
+      serial,
+      cmd,
+      Buffer.alloc(0),
+      clearTimeoutMs,
+      true,
+      options?.signal
+    );
     const detail = parseClearDetailFromResult(result);
     if (detail.reason === 'DEX_MISSING_OR_CORRUPT') {
       targetDeployer.clearDeploymentCache(serial);
@@ -531,7 +592,7 @@ async function clearClipboardDetailWithAllowlist(
       targetDeployer.clearDeploymentCache(serial);
       return { status: 'FAILED', reason: 'DEX_MISSING_OR_CORRUPT' };
     }
-    if (SANITIZED_ADB_TIMEOUT_REGEX.test(msg)) {
+    if (isAbortError(err) || SANITIZED_ADB_TIMEOUT_REGEX.test(msg) || (hasBudget && remainingMs() <= 0)) {
       return { status: 'UNCONFIRMED', reason: 'TIMEOUT' };
     }
     if (UNREACHABLE_DEVICE_REGEX.test(msg)) {
@@ -558,24 +619,42 @@ async function recoverAfterAmbiguousSetWithAllowlist(
   serial: string,
   nonce: string,
   artifact: CleanRoomDexArtifact | undefined,
-  allowlist: readonly string[]
+  allowlist: readonly string[],
+  options?: ClipboardBudgetOptions
 ): Promise<ClipboardCleanupDetail> {
   if (!ClipboardHelper.isValidNonce(nonce)) {
     throw new ClipboardHelperError('INVALID_ARGS', 'Clipboard nonce must be 32 lowercase hex characters.');
   }
   validateCleanRoomArtifactWithAllowlist(artifact, allowlist);
 
+  // Establish one shared wall-clock recovery deadline; never retry inside recovery.
+  const ownDeadlineAt = Date.now() + CLEAN_ROOM_RECOVERY_BUDGET_MS;
+  const recoveryDeadlineAt =
+    options?.deadlineAt !== undefined ? Math.min(options.deadlineAt, ownDeadlineAt) : ownDeadlineAt;
+  const remainingMs = () => recoveryDeadlineAt - Date.now();
+  if (options?.signal?.aborted || remainingMs() < CLEAN_ROOM_MIN_STEP_BUDGET_MS) {
+    return { status: 'UNCONFIRMED', reason: 'TIMEOUT' };
+  }
+
   // Bounded strict column-aligned ps -ef probe via shell_v2 (no grep / || true / fallback).
   // Even zero matches in a single snapshot does NOT prove a late remote SET cannot finish later.
+  const psTimeoutMs = Math.min(CLEAN_ROOM_RECOVERY_PS_TIMEOUT_MS, remainingMs());
   let psRes: ShellExecutionResult;
   try {
-    psRes = await bridge.executeShellWithStdinResult(serial, 'ps -ef', Buffer.alloc(0), 5000, true);
+    psRes = await bridge.executeShellWithStdinResult(
+      serial,
+      'ps -ef',
+      Buffer.alloc(0),
+      psTimeoutMs,
+      true,
+      options?.signal
+    );
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
     if (msg === SHELL_V2_UNAVAILABLE_MESSAGE) {
       return { status: 'UNSUPPORTED', reason: 'SHELL_V2_UNAVAILABLE' };
     }
-    if (SANITIZED_ADB_TIMEOUT_REGEX.test(msg)) {
+    if (isAbortError(err) || SANITIZED_ADB_TIMEOUT_REGEX.test(msg) || remainingMs() <= 0) {
       return { status: 'UNCONFIRMED', reason: 'TIMEOUT' };
     }
     if (UNREACHABLE_DEVICE_REGEX.test(msg)) {
@@ -595,10 +674,28 @@ async function recoverAfterAmbiguousSetWithAllowlist(
     return { status: 'UNCONFIRMED', reason: 'REMOTE_SET_MAY_BE_ACTIVE' };
   }
 
-  // Best-effort single nonce-guarded clear; outcome stays UNCONFIRMED while remote SET is ambiguous.
-  const clearDetail = await clearClipboardDetailWithAllowlist(bridge, serial, nonce, artifact, allowlist);
+  if (options?.signal?.aborted || remainingMs() < CLEAN_ROOM_MIN_STEP_BUDGET_MS) {
+    return { status: 'UNCONFIRMED', reason: 'TIMEOUT' };
+  }
+
+  // Best-effort single nonce-guarded clear sharing the recovery deadline; outcome stays UNCONFIRMED while SET is ambiguous.
+  const clearDetail = await clearClipboardDetailWithAllowlist(
+    bridge,
+    serial,
+    nonce,
+    artifact,
+    allowlist,
+    { deadlineAt: recoveryDeadlineAt, signal: options?.signal }
+  );
   if (clearDetail.reason === 'SHELL_V2_UNAVAILABLE') {
     return { status: 'UNSUPPORTED', reason: 'SHELL_V2_UNAVAILABLE' };
+  }
+  if (
+    clearDetail.status === 'UNCONFIRMED' &&
+    clearDetail.reason === 'TIMEOUT' &&
+    (options?.signal?.aborted || remainingMs() <= 0)
+  ) {
+    return { status: 'UNCONFIRMED', reason: 'TIMEOUT' };
   }
   if (clearDetail.status === 'CLEARED') {
     return { status: 'UNCONFIRMED', reason: 'BEST_EFFORT_CLEAR_OK_REMOTE_SET_AMBIGUOUS' };
@@ -741,7 +838,8 @@ export class ClipboardHelper {
     bridge: AdbBridge,
     serial: string,
     nonce: string,
-    cleanRoomDex?: CleanRoomDexArtifact
+    cleanRoomDex?: CleanRoomDexArtifact,
+    options?: ClipboardBudgetOptions
   ): Promise<ClipboardCleanupDetail> {
     const candidate = cleanRoomDex ?? getInternalCleanRoomCandidate();
     return clearClipboardDetailWithAllowlist(
@@ -749,7 +847,8 @@ export class ClipboardHelper {
       serial,
       nonce,
       candidate,
-      TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST
+      TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST,
+      options
     );
   }
 
@@ -782,7 +881,8 @@ export class ClipboardHelper {
     bridge: AdbBridge,
     serial: string,
     nonce: string,
-    cleanRoomDex?: CleanRoomDexArtifact
+    cleanRoomDex?: CleanRoomDexArtifact,
+    options?: ClipboardBudgetOptions
   ): Promise<ClipboardCleanupDetail> {
     const candidate = cleanRoomDex ?? getInternalCleanRoomCandidate();
     return recoverAfterAmbiguousSetWithAllowlist(
@@ -790,7 +890,8 @@ export class ClipboardHelper {
       serial,
       nonce,
       candidate,
-      TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST
+      TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST,
+      options
     );
   }
 
