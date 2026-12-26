@@ -2844,7 +2844,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         useCleanRoomClipboard: true,
         cleanRoomDex: dexV1,
       }),
-      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'CLEAN_ROOM_TARGET_INACTIVE'
+      (err: unknown) => err instanceof TextInputError && err.code === 'CLIPBOARD_HELPER_FAILED'
     );
     await assert.rejects(
       engine.inputText(`বাংলা ${SENTINEL}`, {
@@ -2852,7 +2852,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         dismissKeyboard: false,
         useCleanRoomClipboard: true,
       }),
-      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'CLEAN_ROOM_TARGET_INACTIVE'
+      (err: unknown) => err instanceof TextInputError && err.code === 'CLIPBOARD_HELPER_FAILED'
     );
     assert.equal(resolveCalls, 0);
     assert.equal(invalidateCalls, 0);
