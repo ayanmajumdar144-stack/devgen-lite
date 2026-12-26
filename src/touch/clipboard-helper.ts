@@ -121,17 +121,20 @@ const LEGACY_CLIP_DEX_SHA256 = crypto
   .digest('hex');
 
 /**
- * Internal production target selector locked to `legacyEmbedded` until a separately approved
- * promotion PR populates `TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST`. Checked statically by verify-dex.mjs.
+ * Internal production target selector promoted to `cleanRoom` for initial controlled rollout.
+ * Enforces strict fail-closed `shell_v2` behavior with no silent fallback to `legacyEmbedded`.
+ * Checked statically by `scripts/verify-dex.mjs`.
  */
-const ACTIVE_CLIP_TARGET: 'legacyEmbedded' | 'cleanRoom' = 'legacyEmbedded';
+const ACTIVE_CLIP_TARGET: 'legacyEmbedded' | 'cleanRoom' = 'cleanRoom';
 
 /**
  * Immutable, module-private allowlist of trusted clean-room DevGenClip SHA-256 digests.
- * Intentionally empty until a separately approved promotion updates android-helpers/dex-manifest.json
- * after Android API 26-35 verification. Never exposed or mutable through any public API.
+ * Pinned strictly to the reproducible, Xiaomi Pad 6-validated clean-room DEX 038 build.
+ * Never exposed or mutable through any public API.
  */
-const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([]);
+const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([
+  'a421045dd0a8ab2e13f11eb6c31c4bff066e2add5d49b4b25594acbbd41cd231',
+]);
 
 function getInternalCleanRoomCandidate(): CleanRoomDexArtifact | undefined {
   if (ACTIVE_CLIP_TARGET !== 'cleanRoom') {
@@ -765,14 +768,15 @@ export class ClipboardHelper {
     return matched.length === 1 ? matched[0] : 'FAILED';
   }
 
-  /**
-   * Validates a clean-room DEX artifact candidate against the immutable trusted production allowlist,
-   * strict size bounds, canonical Base64 encoding, DEX header magic, and legacy-digest rejection.
-   */
+  /** Returns true when the internal production target selector routes clipboard injection to clean-room DEX 038. */
   static isCleanRoomTargetActive(): boolean {
     return ACTIVE_CLIP_TARGET === 'cleanRoom';
   }
 
+  /**
+   * Validates a clean-room DEX artifact candidate against the immutable trusted production allowlist,
+   * strict size bounds, canonical Base64 encoding, DEX header magic, and legacy-digest rejection.
+   */
   static validateCleanRoomArtifact(artifact: CleanRoomDexArtifact | undefined): void {
     validateCleanRoomArtifactWithAllowlist(
       artifact ?? getInternalCleanRoomCandidate(),
