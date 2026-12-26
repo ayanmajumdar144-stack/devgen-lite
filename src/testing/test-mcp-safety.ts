@@ -1589,14 +1589,16 @@ test('P0 regression: text input never leaks expected or actual sentinels in seri
     assert.equal(reads, 1);
   }
 
-  // 8. Unicode & multiline behavior (clipboard success + clipboard failure without leaking sentinel)
+  // 8. Unicode & multiline behavior (promoted clean-room clipboard success + failure without leaking sentinel)
   {
     const unicodePayload = `বাংলা ${EXPECTED}\nline2`;
     const xml = `<hierarchy><node package="com.example.otp" class="android.widget.EditText" focused="true" text="${unicodePayload.replace(/\n/g, '&#10;')}" bounds="[0,0][200,80]"/></hierarchy>`;
     ClipboardHelper.clearDeploymentCache('mock-p0-serial');
     let clipboardOk = true;
-    const origSetClipboard = ClipboardHelper.setClipboard;
-    ClipboardHelper.setClipboard = async () => clipboardOk;
+    const origSetStdin = ClipboardHelper.setClipboardWithStdin;
+    const origClearDetail = ClipboardHelper.clearClipboardWithDetail;
+    ClipboardHelper.setClipboardWithStdin = async () => clipboardOk;
+    ClipboardHelper.clearClipboardWithDetail = async () => ({ status: 'CLEARED' });
     try {
       const okHarness = await makeMcpHarness({ xml });
       try {
@@ -1608,6 +1610,7 @@ test('P0 regression: text input never leaks expected or actual sentinels in seri
         assert.equal(okRes.isError, undefined, serialized);
         assertNoSentinels(serialized, 'unicode clipboard success response');
         assert.match(serialized, /"dispatchMethod":"clipboard"/);
+        assert.match(serialized, /"clipboardCleanup":"CLEARED"/);
         assert.match(serialized, /EXACT_MATCH/);
       } finally {
         await okHarness.close();
@@ -1623,12 +1626,13 @@ test('P0 regression: text input never leaks expected or actual sentinels in seri
         const serialized = JSON.stringify(failRes);
         assert.equal(failRes.isError, true);
         assertNoSentinels(serialized, 'unicode clipboard failure response');
-        assert.match(serialized, /could not set device clipboard/);
+        assert.match(serialized, /AMBIGUOUS_SET/);
       } finally {
         await failHarness.close();
       }
     } finally {
-      ClipboardHelper.setClipboard = origSetClipboard;
+      ClipboardHelper.setClipboardWithStdin = origSetStdin;
+      ClipboardHelper.clearClipboardWithDetail = origClearDetail;
     }
   }
 
@@ -2582,7 +2586,7 @@ test('Phase 1: exact success tokens, 64 KiB UTF-8 clipboard limit, and typed non
     const unicodeSecret = `বাংলা ${SENTINEL}`;
     const engine = new TouchEngine(bridge);
     await assert.rejects(
-      engine.inputText(unicodeSecret, { serial, verifyDelivery: false, dismissKeyboard: false }),
+      engine.inputText(unicodeSecret, { serial, verifyDelivery: false, dismissKeyboard: false, useCleanRoomClipboard: false }),
       (err: unknown) => {
         assert.ok(err instanceof ClipboardHelperError);
         assert.equal(err.code, 'DEX_INTEGRITY_FAILED');
@@ -2625,7 +2629,8 @@ test('Phase 1: exact success tokens, 64 KiB UTF-8 clipboard limit, and typed non
       });
       const serialized = JSON.stringify(res);
       assert.equal(res.isError, true);
-      assert.match(serialized, /sha256_mismatch/);
+      assert.match(serialized, /CLIPBOARD_HELPER_FAILED/);
+      assert.match(serialized, /Clean-room clipboard helper failed before paste; no paste was dispatched\./);
       assert.equal(serialized.includes(SENTINEL), false);
       const friction = fs.readFileSync(path.join(root, 'friction.jsonl'), 'utf8');
       assert.equal(friction.includes(SENTINEL), false);
@@ -2719,18 +2724,18 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
   const adbBridgeUrl = pathToFileURL(path.join(srcRoot, 'device', 'adb-bridge.ts')).href;
   const dexDeployerUrl = pathToFileURL(path.join(srcRoot, 'touch', 'dex-deployer.ts')).href;
   const cleanRoomDexUrl = pathToFileURL(path.join(srcRoot, 'touch', 'clean-room-clip-dex.ts')).href;
-  const ALLOWLIST_DECL = 'const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([]);';
+  const ALLOWLIST_DECL_REGEX = /const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string\[\] = Object\.freeze\(\[[\s\S]*?\]\);/g;
   type ClipboardModule = typeof import('../touch/clipboard-helper.js');
 
   const loadCleanRoomModuleForTest = async (trustedDigests: readonly string[]): Promise<ClipboardModule> => {
     const raw = fs.readFileSync(clipboardSourcePath, 'utf8');
-    assert.equal(raw.split(ALLOWLIST_DECL).length - 1, 1, 'expected exactly one TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST declaration');
+    assert.equal((raw.match(ALLOWLIST_DECL_REGEX) ?? []).length, 1, 'expected exactly one TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST declaration');
     assert.equal(raw.split("'../device/adb-bridge.js'").length - 1, 1, 'expected exactly one adb-bridge import');
     assert.equal(raw.split("'./dex-deployer.js'").length - 1, 1, 'expected exactly one dex-deployer import');
     assert.equal(raw.split("'./clean-room-clip-dex.js'").length - 1, 1, 'expected exactly one clean-room-clip-dex import');
 
     const patched = raw
-      .replace(ALLOWLIST_DECL, `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze(${JSON.stringify(trustedDigests)});`)
+      .replace(ALLOWLIST_DECL_REGEX, `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze(${JSON.stringify(trustedDigests)});`)
       .replace("'../device/adb-bridge.js'", JSON.stringify(adbBridgeUrl))
       .replace("'./dex-deployer.js'", JSON.stringify(dexDeployerUrl))
       .replace("'./clean-room-clip-dex.js'", JSON.stringify(cleanRoomDexUrl));
@@ -2815,24 +2820,28 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         adbCalls++;
         throw new Error('ADB must not be called');
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async () => {
         adbCalls++;
         throw new Error('ADB stdin must not be called');
       },
     } as unknown as AdbBridge;
 
-    // Public production API rejects even a valid self-hashed clean-room DEX because allowlist is empty
+    // Public production API rejects an unallowlisted clean-room DEX because allowlist pins only the promoted DEX 038 digest
     await assert.rejects(
       ClipboardHelper.setClipboardWithStdin(zeroCallBridge, `বাংলা ${SENTINEL}`, 'zero-serial', nonceA, dexV1),
-      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'CLEAN_ROOM_DEX_UNAVAILABLE'
+      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'DEX_INTEGRITY_FAILED'
     );
     await assert.rejects(
       ClipboardHelper.clearClipboard(zeroCallBridge, 'zero-serial', nonceA, dexV1),
-      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'CLEAN_ROOM_DEX_UNAVAILABLE'
+      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'DEX_INTEGRITY_FAILED'
     );
+
+    // An empty allowlist module still fails closed with CLEAN_ROOM_DEX_UNAVAILABLE
+    const emptyAllowlistMod = await loadCleanRoomModuleForTest([]);
     await assert.rejects(
-      ClipboardHelper.setClipboardWithStdin(zeroCallBridge, `বাংলা ${SENTINEL}`, 'zero-serial', nonceA),
-      (err: unknown) => err instanceof ClipboardHelperError && err.code === 'CLEAN_ROOM_DEX_UNAVAILABLE'
+      emptyAllowlistMod.ClipboardHelper.setClipboardWithStdin(zeroCallBridge, `বাংলা ${SENTINEL}`, 'zero-serial', nonceA),
+      (err: unknown) => err instanceof emptyAllowlistMod.ClipboardHelperError && err.code === 'CLEAN_ROOM_DEX_UNAVAILABLE'
     );
 
     // TouchEngine.inputText runs preflight BEFORE ensureSerial() and invalidateHierarchyCache()
@@ -2843,14 +2852,6 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         dismissKeyboard: false,
         useCleanRoomClipboard: true,
         cleanRoomDex: dexV1,
-      }),
-      (err: unknown) => err instanceof TextInputError && err.code === 'CLIPBOARD_HELPER_FAILED'
-    );
-    await assert.rejects(
-      engine.inputText(`বাংলা ${SENTINEL}`, {
-        verifyDelivery: false,
-        dismissKeyboard: false,
-        useCleanRoomClipboard: true,
       }),
       (err: unknown) => err instanceof TextInputError && err.code === 'CLIPBOARD_HELPER_FAILED'
     );
@@ -2867,6 +2868,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         asciiCommands.push(cmd);
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async () => {
         throw new Error('ASCII path must not invoke shell -T stdin');
       },
@@ -3056,6 +3058,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         }
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string, stdinData: Buffer | string) => {
         if (cmd.includes(`CLASSPATH=${pathV1} app_process /data/local/tmp devgen.DevGenClip clear `)) {
           seenShellCmds.push(cmd);
@@ -3105,6 +3108,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd === `sha256sum ${pathV1} 2>/dev/null`) return `${dexV1.expectedSha256}  ${pathV1}`;
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async () => ({
         stdout: 'DEVGEN_CLIP_ERR:INVALID_BASE64\nDEVGEN_CLIP_OK',
         stderr: '',
@@ -3140,6 +3144,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd.includes(`> ${pathV2}`)) { present.add(pathV2); return ''; }
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string) => {
         invocations.push(cmd);
         return { stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 };
@@ -3173,6 +3178,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd.includes('base64 -d')) { uploadCalled = true; return ''; }
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async () => { appProcessCalled = true; return { stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 }; },
     } as unknown as AdbBridge;
 
@@ -3199,6 +3205,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd === `rm -f ${pathV2}`) { removed = true; return ''; }
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async () => { invoked = true; return { stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 }; },
     } as unknown as AdbBridge;
 
@@ -3286,6 +3293,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd === `sha256sum ${pathV2} 2>/dev/null`) { v2Probes++; return `${dexV2.expectedSha256}  ${pathV2}`; }
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string) => {
         if (failV1Next && cmd.includes(pathV1)) {
           failV1Next = false;
@@ -3326,6 +3334,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
       resolveActiveSerial: async () => serial,
       invalidateHierarchyCache: () => {},
       executeShell: async () => '',
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async () => ({ stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 }),
     } as unknown as AdbBridge;
     const origValidate = ClipboardHelper.validateCleanRoomArtifact;
@@ -3486,6 +3495,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
           if (cmd === `sha256sum ${pathV1} 2>/dev/null`) return `${dexV1.expectedSha256}  ${pathV1}`;
           return '';
         },
+        getSdkVersion: async () => 34,
         executeShellWithStdinResult: async () => tc.result,
       } as unknown as AdbBridge;
       await assert.rejects(
@@ -3504,6 +3514,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd === `sha256sum ${pathV1} 2>/dev/null`) return `${dexV1.expectedSha256}  ${pathV1}`;
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
     } as unknown as AdbBridge;
     assert.equal(
@@ -3517,6 +3528,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         if (cmd === `sha256sum ${pathV1} 2>/dev/null`) return `${dexV1.expectedSha256}  ${pathV1}`;
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async () => {
         throw new Error(SHELL_V2_UNAVAILABLE_MESSAGE);
       },
@@ -3531,8 +3543,9 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
   {
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
     const { stdout } = await execFileAsync(process.execPath, [path.join(repoRoot, 'scripts', 'verify-dex.mjs')]);
-    assert.match(stdout, /DEX manifest verified: DevGenClip \[legacyEmbedded\]/);
-    assert.match(stdout, /9e2edecee32ec680b32fc437db083f04a2d450c689eed0d9d629e141b898fe40/);
+    assert.match(stdout, /DEX manifest verified: DevGenClip \[cleanRoom\]/);
+    assert.match(stdout, /a421045dd0a8ab2e13f11eb6c31c4bff066e2add5d49b4b25594acbbd41cd231/);
+    assert.match(stdout, /Production target consistency verified: activeTarget=cleanRoom \(allowlistEmpty=false\)/);
 
     await assert.rejects(
       execFileAsync(process.execPath, [path.join(repoRoot, 'android-helpers', 'build.mjs'), '--out']),
@@ -3684,9 +3697,9 @@ test('PR-B: verification-first cleanup order, 1x 250ms retry, strict normalizati
   const adbBridgeUrl = pathToFileURL(path.join(srcRoot, 'device', 'adb-bridge.ts')).href;
   const dexDeployerUrl = pathToFileURL(path.join(srcRoot, 'touch', 'dex-deployer.ts')).href;
   const cleanRoomDexUrl = pathToFileURL(path.join(srcRoot, 'touch', 'clean-room-clip-dex.ts')).href;
-  const allowlistDecl = 'const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([]);';
+  const allowlistDeclRegex = /const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string\[\] = Object\.freeze\(\[[\s\S]*?\]\);/;
   const patched = fs.readFileSync(clipboardSourcePath, 'utf8')
-    .replace(allowlistDecl, `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze(${JSON.stringify([fakeDex.expectedSha256])});`)
+    .replace(allowlistDeclRegex, `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze(${JSON.stringify([fakeDex.expectedSha256])});`)
     .replace("'../device/adb-bridge.js'", JSON.stringify(adbBridgeUrl))
     .replace("'./dex-deployer.js'", JSON.stringify(dexDeployerUrl))
     .replace("'./clean-room-clip-dex.js'", JSON.stringify(cleanRoomDexUrl));
@@ -3807,6 +3820,7 @@ test('PR-B: verification-first cleanup order, 1x 250ms retry, strict normalizati
         if (cmd === 'command -v sha256sum 2>/dev/null') return '/system/bin/sha256sum';
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string) => behavior(cmd),
     }) as unknown as AdbBridge;
 
@@ -4941,9 +4955,9 @@ test('Gate 4 Task 4: bounded recovery timeout budget, clamping, AbortSignal, she
   const adbBridgeUrl = pathToFileURL(path.join(srcRoot, 'device', 'adb-bridge.ts')).href;
   const dexDeployerUrl = pathToFileURL(path.join(srcRoot, 'touch', 'dex-deployer.ts')).href;
   const cleanRoomDexUrl = pathToFileURL(path.join(srcRoot, 'touch', 'clean-room-clip-dex.ts')).href;
-  const allowlistDecl = 'const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([]);';
+  const allowlistDeclRegex = /const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string\[\] = Object\.freeze\(\[[\s\S]*?\]\);/;
   const patched = fs.readFileSync(clipboardSourcePath, 'utf8')
-    .replace(allowlistDecl, `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze(${JSON.stringify([fakeDex.expectedSha256])});`)
+    .replace(allowlistDeclRegex, `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze(${JSON.stringify([fakeDex.expectedSha256])});`)
     .replace("'../device/adb-bridge.js'", JSON.stringify(adbBridgeUrl))
     .replace("'./dex-deployer.js'", JSON.stringify(dexDeployerUrl))
     .replace("'./clean-room-clip-dex.js'", JSON.stringify(cleanRoomDexUrl));
@@ -4974,6 +4988,7 @@ test('Gate 4 Task 4: bounded recovery timeout budget, clamping, AbortSignal, she
         if (cmd === `sha256sum ${remotePath} 2>/dev/null`) return `${fakeDex.expectedSha256}  ${remotePath}`;
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string, _stdin: unknown, timeoutMs?: number, _sens?: boolean, signal?: AbortSignal) => {
         seen.push({ cmd, timeoutMs, hasSignal: Boolean(signal) });
         if (cmd === 'ps -ef') {
@@ -5003,6 +5018,7 @@ test('Gate 4 Task 4: bounded recovery timeout budget, clamping, AbortSignal, she
     const bridge = {
       executeShell: async (_s: string, cmd: string) =>
         cmd === `sha256sum ${remotePath} 2>/dev/null` ? `${fakeDex.expectedSha256}  ${remotePath}` : '',
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string) => {
         if (cmd === 'ps -ef') {
           clockOffset += 7800; // 200ms left < 250ms min step
@@ -5038,6 +5054,7 @@ test('Gate 4 Task 4: bounded recovery timeout budget, clamping, AbortSignal, she
         }
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string) => {
         if (cmd === 'ps -ef') {
           clockOffset += 2000;
@@ -5067,6 +5084,7 @@ test('Gate 4 Task 4: bounded recovery timeout budget, clamping, AbortSignal, she
         }
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string) => {
         if (cmd.includes('devgen.DevGenClip set ')) return { stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 };
         throw new Error('ADB command timed out after 500ms [sensitive payload omitted]');
@@ -5146,6 +5164,7 @@ test('Gate 4 Task 4: bounded recovery timeout budget, clamping, AbortSignal, she
     const bridge = {
       executeShell: async (_s: string, cmd: string) =>
         cmd === `sha256sum ${remotePath} 2>/dev/null` ? `${fakeDex.expectedSha256}  ${remotePath}` : '',
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string, _stdin: unknown, timeoutMs?: number) => {
         if (cmd.includes('devgen.DevGenClip set ')) {
           setTimeoutSeen = timeoutMs;
@@ -5184,6 +5203,7 @@ test('Gate 4 Task 4: bounded recovery timeout budget, clamping, AbortSignal, she
     const bridge = {
       executeShell: async (_s: string, cmd: string) =>
         cmd === `sha256sum ${remotePath} 2>/dev/null` ? `${fakeDex.expectedSha256}  ${remotePath}` : '',
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, _cmd: string, _stdin: unknown, timeoutMs?: number) => {
         clearTimeoutSeen = timeoutMs;
         return { stdout: 'DEVGEN_CLIP_CLEAR_OK', stderr: '', exitCode: 0 };
@@ -5331,6 +5351,7 @@ test('Gate 5 S4: verificationSnapshot redacts unfocused mirrored TextView text w
   const directRes = await new TouchEngine(pureBridge).inputText(payload, {
     dismissKeyboard: false,
     packageName: 'com.example.app',
+    useCleanRoomClipboard: false,
   });
   const serialized = JSON.stringify(directRes);
   assert.equal(serialized.includes(payload), false, 'serialized TouchEngine result must not contain injected payload');
@@ -5411,10 +5432,14 @@ test('Gate 5 S4: verificationSnapshot redacts unfocused mirrored TextView text w
     assert.equal(reads, 1, 'mirrored TextView screen must converge in 1 confirming read');
   }
 
-  // 9. Clean-room routing path receives equivalent snapshot redaction & production invariants stay locked
-  assert.equal(ClipboardHelper.isCleanRoomTargetActive(), false, 'production target must remain legacyEmbedded');
+  // 9. Promoted clean-room target is active; invalid artifact fails closed before paste
+  assert.equal(ClipboardHelper.isCleanRoomTargetActive(), true, 'promoted production target must be cleanRoom');
   await assert.rejects(
-    new TouchEngine(pureBridge).inputText(payload, { serial: 's4-pure', useCleanRoomClipboard: true, verifyDelivery: false }),
+    new TouchEngine(pureBridge).inputText(payload, {
+      serial: 's4-pure',
+      cleanRoomDex: { base64: 'not-valid!!!', expectedSha256: '0'.repeat(64) },
+      verifyDelivery: false,
+    }),
     (err: unknown) => err instanceof TextInputError && err.code === 'CLIPBOARD_HELPER_FAILED'
   );
 });
@@ -5448,8 +5473,6 @@ test('Gate 5 S4: isolated clean-room TouchEngine applies equivalent mirror TextV
     const gestureTypesUrl = pathToFileURL(path.join(srcTypes, 'gesture.ts')).href;
 
     const rawClip = fs.readFileSync(path.join(srcTouch, 'clipboard-helper.ts'), 'utf8')
-      .replace("const ACTIVE_CLIP_TARGET: 'legacyEmbedded' | 'cleanRoom' = 'legacyEmbedded';", "const ACTIVE_CLIP_TARGET: 'legacyEmbedded' | 'cleanRoom' = 'cleanRoom';")
-      .replace('const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([]);', `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze(['${expectedSha}']);`)
       .replace("'../device/adb-bridge.js'", JSON.stringify(adbBridgeUrl))
       .replace("'./dex-deployer.js'", JSON.stringify(dexDeployerUrl))
       .replace("'./clean-room-clip-dex.js'", JSON.stringify(cleanRoomDexUrl));
@@ -5480,6 +5503,7 @@ test('Gate 5 S4: isolated clean-room TouchEngine applies equivalent mirror TextV
         if (cmd.startsWith('sha256sum ')) return `${expectedSha}  ${cmd.split(/\s+/)[1]}\n`;
         return '';
       },
+      getSdkVersion: async () => 34,
       executeShellWithStdinResult: async (_s: string, cmd: string) => {
         if (cmd.includes('devgen.DevGenClip set ')) return { stdout: 'DEVGEN_CLIP_OK\n', stderr: '', exitCode: 0 };
         if (cmd.includes('devgen.DevGenClip clear ')) return { stdout: 'DEVGEN_CLIP_CLEAR_OK\n', stderr: '', exitCode: 0 };
@@ -5537,6 +5561,7 @@ test('Gate 5.1 follow-up: targeted embedded-substring redaction covers >= 8 char
   const directRes = await new TouchEngine(bridge).inputText(payload, {
     dismissKeyboard: false,
     packageName: 'com.example.app',
+    useCleanRoomClipboard: false,
   });
   const snapXml = directRes.verificationSnapshot?.xml ?? '';
   assert.equal(directRes.verificationSnapshot?.redacted, true);
@@ -5611,9 +5636,243 @@ test('Gate 5.1 follow-up: targeted embedded-substring redaction covers >= 8 char
   const boundaryOut = UiNodeFinder.redactInputFieldText(boundaryXml, '[REDACTED]', [boundaryVal]);
   assert.equal(boundaryOut.includes('text="Code: [REDACTED]!"'), true, '8-char boundary value must redact embedded substring');
 
-  // 6. Unrelated labels stay byte-for-byte untouched and production invariants remain locked
+  // 6. Unrelated labels stay byte-for-byte untouched and promoted clean-room target stays active
   const unrelatedXml =
     '<hierarchy><node package="com.example.app" class="android.widget.TextView" focused="false" text="Keep &amp; Preserve" bounds="[0,0][200,40]"/></hierarchy>';
   assert.equal(UiNodeFinder.redactInputFieldText(unrelatedXml, '[REDACTED]', [payload]), unrelatedXml);
-  assert.equal(ClipboardHelper.isCleanRoomTargetActive(), false);
+  assert.equal(ClipboardHelper.isCleanRoomTargetActive(), true);
+});
+
+test('Production promotion: default cleanRoom routing pins exact DEX 038 and fails closed without shell_v2 (no legacy fallback)', async () => {
+  assert.equal(ClipboardHelper.isCleanRoomTargetActive(), true);
+  const expectedCleanSha = 'a421045dd0a8ab2e13f11eb6c31c4bff066e2add5d49b4b25594acbbd41cd231';
+  const expectedCleanPath = `/data/local/tmp/devgen-lite-clip-cleanroom-${expectedCleanSha}.dex`;
+
+  // 1. Default production path routes to clean-room DEX 038 and cleans up with nonce
+  let setCmd = '';
+  let clearCmd = '';
+  let legacyCalls = 0;
+  const origLegacySet = ClipboardHelper.setClipboard;
+  ClipboardHelper.setClipboard = async () => { legacyCalls++; return true; };
+  try {
+    const cleanBridge = {
+      resolveActiveSerial: async () => 'promo-clean-ok',
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd.startsWith('sha256sum ')) return `${expectedCleanSha}  ${expectedCleanPath}\n`;
+        return '';
+      },
+      getSdkVersion: async () => 34,
+      executeShellWithStdinResult: async (_s: string, cmd: string) => {
+        if (cmd.includes('devgen.DevGenClip set ')) {
+          setCmd = cmd;
+          return { stdout: 'DEVGEN_CLIP_OK\n', stderr: '', exitCode: 0 };
+        }
+        if (cmd.includes('devgen.DevGenClip clear ')) {
+          clearCmd = cmd;
+          return { stdout: 'DEVGEN_CLIP_CLEAR_OK\n', stderr: '', exitCode: 0 };
+        }
+        throw new Error(`unexpected cmd: ${cmd}`);
+      },
+    } as unknown as AdbBridge;
+    const okRes = await new TouchEngine(cleanBridge).inputText('Promo-বাংলা-ok', {
+      verifyDelivery: false,
+      dismissKeyboard: false,
+    });
+    assert.equal(okRes.success, true);
+    assert.equal(okRes.clipboardCleanup, 'CLEARED');
+    assert.ok(setCmd.includes(`CLASSPATH=${expectedCleanPath}`));
+    assert.ok(clearCmd.includes(`CLASSPATH=${expectedCleanPath}`));
+    assert.equal(legacyCalls, 0, 'promoted default must not call legacy setClipboard');
+
+    // 2. Missing shell_v2 fails closed with SHELL_V2_UNAVAILABLE, zero paste, and zero legacy fallback
+    let pasteDispatched = false;
+    const noV2Bridge = {
+      resolveActiveSerial: async () => 'promo-no-v2',
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === 'input keyevent 279') pasteDispatched = true;
+        if (cmd.startsWith('sha256sum ')) return `${expectedCleanSha}  ${expectedCleanPath}\n`;
+        return '';
+      },
+      getSdkVersion: async () => 34,
+      executeShellWithStdinResult: async () => {
+        throw new Error(SHELL_V2_UNAVAILABLE_MESSAGE);
+      },
+    } as unknown as AdbBridge;
+    await assert.rejects(
+      new TouchEngine(noV2Bridge).inputText('Promo-বাংলা-nov2', { verifyDelivery: false, dismissKeyboard: false }),
+      (err: unknown) =>
+        err instanceof TextInputError &&
+        err.code === 'CLIPBOARD_HELPER_FAILED' &&
+        err.clipboardCleanup === 'UNSUPPORTED' &&
+        err.clipboardCleanupDetail?.reason === 'SHELL_V2_UNAVAILABLE'
+    );
+    assert.equal(pasteDispatched, false, 'missing shell_v2 must never dispatch paste');
+    assert.equal(legacyCalls, 0, 'missing shell_v2 must never silently fall back to legacyEmbedded');
+
+    // 3. Mismatched artifact digest is rejected before ADB interaction
+    const untouchedBridge = {
+      resolveActiveSerial: async () => { throw new Error('must not resolve serial'); },
+      invalidateHierarchyCache: () => {},
+    } as unknown as AdbBridge;
+    await assert.rejects(
+      new TouchEngine(untouchedBridge).inputText('Promo-বাংলা-bad', {
+        cleanRoomDex: { base64: Buffer.from('dex\n038\0tampered').toString('base64'), expectedSha256: '0'.repeat(64) },
+        verifyDelivery: false,
+      }),
+      (err: unknown) => err instanceof TextInputError && err.code === 'CLIPBOARD_HELPER_FAILED'
+    );
+  } finally {
+    ClipboardHelper.setClipboard = origLegacySet;
+    ClipboardHelper.clearDeploymentCache();
+  }
+});
+
+test('PR #27 support boundary: clean-room enforces Android 14 (API 34) fail-closed before DEX deploy or clipboard mutation', async () => {
+  const expectedCleanSha = 'a421045dd0a8ab2e13f11eb6c31c4bff066e2add5d49b4b25594acbbd41cd231';
+  const expectedCleanPath = `/data/local/tmp/devgen-lite-clip-cleanroom-${expectedCleanSha}.dex`;
+  const origLegacySet = ClipboardHelper.setClipboard;
+  let legacyCalls = 0;
+  ClipboardHelper.setClipboard = async () => { legacyCalls++; return true; };
+
+  try {
+    // 1. API 34 + shell_v2: eligible (succeeds and clears)
+    const api34Bridge = {
+      resolveActiveSerial: async () => 'sdk-34-ok',
+      invalidateHierarchyCache: () => {},
+      getSdkVersion: async () => 34,
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd.startsWith('sha256sum ')) return `${expectedCleanSha}  ${expectedCleanPath}\n`;
+        return '';
+      },
+      executeShellWithStdinResult: async (_s: string, cmd: string) => {
+        if (cmd.includes('devgen.DevGenClip set ')) return { stdout: 'DEVGEN_CLIP_OK\n', stderr: '', exitCode: 0 };
+        if (cmd.includes('devgen.DevGenClip clear ')) return { stdout: 'DEVGEN_CLIP_CLEAR_OK\n', stderr: '', exitCode: 0 };
+        throw new Error(`unexpected cmd: ${cmd}`);
+      },
+    } as unknown as AdbBridge;
+    const okRes = await new TouchEngine(api34Bridge).inputText('Boundary-বাংলা-34', {
+      verifyDelivery: false,
+      dismissKeyboard: false,
+    });
+    assert.equal(okRes.success, true);
+    assert.equal(okRes.clipboardCleanup, 'CLEARED');
+
+    // 2. API 34 without shell_v2: fails closed with SHELL_V2_UNAVAILABLE (not UNSUPPORTED_API_LEVEL)
+    let noV2Paste = 0;
+    const api34NoV2 = {
+      resolveActiveSerial: async () => 'sdk-34-nov2',
+      invalidateHierarchyCache: () => {},
+      getSdkVersion: async () => 34,
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === 'input keyevent 279') noV2Paste++;
+        if (cmd.startsWith('sha256sum ')) return `${expectedCleanSha}  ${expectedCleanPath}\n`;
+        return '';
+      },
+      executeShellWithStdinResult: async () => {
+        throw new Error(SHELL_V2_UNAVAILABLE_MESSAGE);
+      },
+    } as unknown as AdbBridge;
+    await assert.rejects(
+      new TouchEngine(api34NoV2).inputText('Boundary-বাংলা-nov2', { verifyDelivery: false, dismissKeyboard: false }),
+      (err: unknown) =>
+        err instanceof TextInputError &&
+        err.code === 'CLIPBOARD_HELPER_FAILED' &&
+        err.clipboardCleanup === 'UNSUPPORTED' &&
+        err.clipboardCleanupDetail?.reason === 'SHELL_V2_UNAVAILABLE'
+    );
+    assert.equal(noV2Paste, 0);
+
+    // 3-5. API < 34, API > 34, and unknown API level: fail closed BEFORE DEX deploy, clipboard write, or paste
+    const rejectedCases: Array<{ label: string; sdk: number | undefined }> = [
+      { label: 'api-26', sdk: 26 },
+      { label: 'api-33', sdk: 33 },
+      { label: 'api-35', sdk: 35 },
+      { label: 'api-36', sdk: 36 },
+      { label: 'api-unknown', sdk: undefined },
+    ];
+    for (const tc of rejectedCases) {
+      let deployOrPasteCalls = 0;
+      let stdinCalls = 0;
+      const rejectedBridge = {
+        resolveActiveSerial: async () => tc.label,
+        invalidateHierarchyCache: () => {},
+        getSdkVersion: async () => tc.sdk,
+        executeShell: async () => { deployOrPasteCalls++; throw new Error('must not deploy DEX or paste'); },
+        executeShellWithStdinResult: async () => { stdinCalls++; throw new Error('must not invoke clipboard helper'); },
+      } as unknown as AdbBridge;
+
+      await assert.rejects(
+        new TouchEngine(rejectedBridge).inputText('Boundary-বাংলা-reject', {
+          verifyDelivery: false,
+          dismissKeyboard: false,
+        }),
+        (err: unknown) =>
+          err instanceof TextInputError &&
+          err.code === 'CLIPBOARD_HELPER_FAILED' &&
+          err.clipboardCleanup === 'UNSUPPORTED' &&
+          err.clipboardCleanupDetail?.reason === 'UNSUPPORTED_API_LEVEL' &&
+          !err.message.includes('Boundary-বাংলা-reject'),
+        `expected ${tc.label} to fail closed with UNSUPPORTED_API_LEVEL`
+      );
+      const clearDetail = await ClipboardHelper.clearClipboardWithDetail(
+        rejectedBridge,
+        tc.label,
+        ClipboardHelper.generateNonce()
+      );
+      assert.deepEqual(clearDetail, { status: 'UNSUPPORTED', reason: 'UNSUPPORTED_API_LEVEL' });
+      assert.equal(deployOrPasteCalls, 0, `${tc.label}: zero DEX deploy or paste events allowed`);
+      assert.equal(stdinCalls, 0, `${tc.label}: zero clipboard stdin writes allowed`);
+    }
+    assert.equal(legacyCalls, 0, 'unsupported API levels must never silently fall back to legacyEmbedded');
+
+    // 5b. Internal programmatic explicit opt-out (useCleanRoomClipboard: false) remains available
+    //     without API 34 gating; unreachable from MCP because tool schemas reject unknown properties.
+    for (const optOutSdk of [33, undefined] as const) {
+      let optOutLegacyCalls = 0;
+      ClipboardHelper.setClipboard = async () => { optOutLegacyCalls++; return true; };
+      const optOutBridge = {
+        resolveActiveSerial: async () => `optout-${optOutSdk ?? 'unknown'}`,
+        invalidateHierarchyCache: () => {},
+        getSdkVersion: async () => optOutSdk,
+        executeShell: async () => '',
+        executeShellWithStdinResult: async () => { throw new Error('opt-out must not use clean-room stdin'); },
+      } as unknown as AdbBridge;
+      const optOutRes = await new TouchEngine(optOutBridge).inputText('OptOut-বাংলা-legacy', {
+        verifyDelivery: false,
+        dismissKeyboard: false,
+        useCleanRoomClipboard: false,
+      });
+      assert.equal(optOutRes.success, true);
+      assert.equal(optOutLegacyCalls, 1, `explicit programmatic opt-out must route to legacy for SDK=${optOutSdk}`);
+    }
+    ClipboardHelper.setClipboard = async () => { legacyCalls++; return true; };
+
+    // 6. AdbBridge.getSdkVersion() strict parsing, caching valid positive int only, non-positive timeout guard
+    const probeBridge = new AdbBridge({ adbPath: '__DISABLED__', defaultTimeoutMs: 5000 });
+    let calls = 0;
+    const responses = ['', 'unknown', '0', '-5', '34\n'];
+    probeBridge.executeShell = async (_s, cmd) => {
+      assert.equal(cmd, 'getprop ro.build.version.sdk');
+      return responses[calls++] ?? '34\n';
+    };
+    assert.equal(await probeBridge.getSdkVersion('sdk-parse'), undefined);
+    assert.equal(await probeBridge.getSdkVersion('sdk-parse'), undefined);
+    assert.equal(await probeBridge.getSdkVersion('sdk-parse'), undefined);
+    assert.equal(await probeBridge.getSdkVersion('sdk-parse'), undefined);
+    assert.equal(await probeBridge.getSdkVersion('sdk-parse'), 34);
+    assert.equal(calls, 5, 'invalid/empty API outputs must not be cached');
+    assert.equal(await probeBridge.getSdkVersion('sdk-parse'), 34);
+    assert.equal(calls, 5, 'valid positive API integer must be cached');
+    assert.equal(await probeBridge.getSdkVersion('sdk-parse', { timeoutMs: 0 }), 34, 'cached fast path skips timeout probe');
+    await assert.rejects(
+      probeBridge.getSdkVersion('sdk-uncached-zero', { timeoutMs: 0 }),
+      /^Error: ADB command timed out after 0ms \[sensitive payload omitted\]$/
+    );
+    assert.equal(calls, 5, 'non-positive timeout must reject before spawning getprop probe');
+  } finally {
+    ClipboardHelper.setClipboard = origLegacySet;
+    ClipboardHelper.clearDeploymentCache();
+  }
 });

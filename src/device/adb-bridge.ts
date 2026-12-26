@@ -261,6 +261,13 @@ function resolveDefaultAdbPath(customPath?: string): string {
 export const SHELL_V2_UNAVAILABLE_MESSAGE =
   'ADB device does not support shell_v2; stdin transport failed closed.';
 
+/** Approved Android SDK API levels eligible for initial clean-room `DevGenClip` promotion. */
+export const CLEAN_ROOM_SUPPORTED_SDK_LEVELS: readonly number[] = Object.freeze([34]);
+
+/** Sanitized error message thrown when a device's Android API level is outside the approved clean-room support boundary. */
+export const UNSUPPORTED_SDK_LEVEL_MESSAGE =
+  'Clean-room clipboard helper requires Android 14 (API 34); unsupported or unknown device API level failed closed.';
+
 /** Raw separated streams and remote exit status from a `shell,v2` stdin invocation. */
 export interface ShellExecutionResult {
   readonly stdout: string;
@@ -422,7 +429,7 @@ export async function executeShellV2Process(
 export class AdbBridge {
   private adbPath: string;
   private defaultTimeoutMs: number;
-  private deviceMetadataCache: Map<string, { androidVersion?: string }> = new Map();
+  private deviceMetadataCache: Map<string, { androidVersion?: string; sdkInt?: number }> = new Map();
   private refreshRateCache: Map<string, { rate: number; isFallback: boolean; timestamp: number }> = new Map();
   private resolutionCache: Map<string, { resolution: DeviceResolution; timestamp: number }> = new Map();
   private shellV2Cache: Map<string, boolean> = new Map();
@@ -682,7 +689,8 @@ export class AdbBridge {
           info.isRefreshRateFallback = rateInfo?.isFallback;
           info.androidVersion = androidVersion;
           if (androidVersion) {
-            this.deviceMetadataCache.set(serial, { androidVersion });
+            const existing = this.deviceMetadataCache.get(serial);
+            this.deviceMetadataCache.set(serial, { ...existing, androidVersion });
           }
         } catch {
           // Non-fatal if properties fail to load
@@ -866,6 +874,40 @@ export class AdbBridge {
    */
   async getAndroidVersion(serial: string): Promise<string> {
     return this.executeShell(serial, 'getprop ro.build.version.release', 5000);
+  }
+
+  /**
+   * Queries and caches the device Android SDK API level (`ro.build.version.sdk`, e.g. `34`).
+   * Returns `undefined` when the property is empty or malformed; never caches errors or invalid outputs.
+   */
+  async getSdkVersion(
+    serial: string,
+    options?: { timeoutMs?: number; signal?: AbortSignal }
+  ): Promise<number | undefined> {
+    if (!serial) throw new Error('Target device serial is required to query Android SDK API level.');
+    if (options?.signal?.aborted) {
+      throw createAbortError('ADB Android SDK version check aborted');
+    }
+    const cached = this.deviceMetadataCache.get(serial)?.sdkInt;
+    if (cached !== undefined) {
+      return cached;
+    }
+    if (options?.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) {
+      const budgetMs = Number.isFinite(options.timeoutMs) ? Math.max(0, Math.trunc(options.timeoutMs)) : 0;
+      throw new Error(`ADB command timed out after ${budgetMs}ms [sensitive payload omitted]`);
+    }
+    const probeTimeout = options?.timeoutMs !== undefined ? Math.min(5000, options.timeoutMs) : 5000;
+    const raw = (await this.executeShell(serial, 'getprop ro.build.version.sdk', probeTimeout, true, options?.signal)).trim();
+    if (!/^\d+$/.test(raw)) {
+      return undefined;
+    }
+    const sdkInt = Number(raw);
+    if (!Number.isSafeInteger(sdkInt) || sdkInt <= 0) {
+      return undefined;
+    }
+    const existing = this.deviceMetadataCache.get(serial);
+    this.deviceMetadataCache.set(serial, { ...existing, sdkInt });
+    return sdkInt;
   }
 
   /**

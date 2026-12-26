@@ -8,7 +8,9 @@
 import crypto from 'node:crypto';
 import {
   AdbBridge,
+  CLEAN_ROOM_SUPPORTED_SDK_LEVELS,
   SHELL_V2_UNAVAILABLE_MESSAGE,
+  UNSUPPORTED_SDK_LEVEL_MESSAGE,
   isAbortError,
   type ShellExecutionResult,
 } from '../device/adb-bridge.js';
@@ -61,6 +63,7 @@ export type ClipboardHelperErrorCode =
   | 'INVOKE_FAILED'
   | 'CLEAN_ROOM_DEX_UNAVAILABLE'
   | 'CLEAN_ROOM_TARGET_INACTIVE'
+  | 'UNSUPPORTED_API_LEVEL'
   | 'DEX_INTEGRITY_FAILED'
   | 'DEX_DEPLOYMENT_FAILED'
   | 'DEX_MISSING_OR_CORRUPT'
@@ -121,17 +124,20 @@ const LEGACY_CLIP_DEX_SHA256 = crypto
   .digest('hex');
 
 /**
- * Internal production target selector locked to `legacyEmbedded` until a separately approved
- * promotion PR populates `TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST`. Checked statically by verify-dex.mjs.
+ * Internal production target selector promoted to `cleanRoom` for initial controlled rollout.
+ * Enforces strict fail-closed `shell_v2` behavior with no silent fallback to `legacyEmbedded`.
+ * Checked statically by `scripts/verify-dex.mjs`.
  */
-const ACTIVE_CLIP_TARGET: 'legacyEmbedded' | 'cleanRoom' = 'legacyEmbedded';
+const ACTIVE_CLIP_TARGET: 'legacyEmbedded' | 'cleanRoom' = 'cleanRoom';
 
 /**
  * Immutable, module-private allowlist of trusted clean-room DevGenClip SHA-256 digests.
- * Intentionally empty until a separately approved promotion updates android-helpers/dex-manifest.json
- * after Android API 26-35 verification. Never exposed or mutable through any public API.
+ * Pinned strictly to the reproducible, Xiaomi Pad 6-validated clean-room DEX 038 build.
+ * Never exposed or mutable through any public API.
  */
-const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([]);
+const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([
+  'a421045dd0a8ab2e13f11eb6c31c4bff066e2add5d49b4b25594acbbd41cd231',
+]);
 
 function getInternalCleanRoomCandidate(): CleanRoomDexArtifact | undefined {
   if (ACTIVE_CLIP_TARGET !== 'cleanRoom') {
@@ -262,6 +268,23 @@ function getOrCreateCleanRoomDeployer(validated: ValidatedCleanRoomArtifact): De
   return entry;
 }
 
+async function assertSupportedCleanRoomSdk(
+  bridge: AdbBridge,
+  serial: string,
+  options?: ClipboardBudgetOptions
+): Promise<void> {
+  const sdkTimeoutMs = options?.deadlineAt !== undefined
+    ? options.deadlineAt - Date.now()
+    : undefined;
+  const sdkInt = await bridge.getSdkVersion(serial, {
+    ...(sdkTimeoutMs !== undefined ? { timeoutMs: sdkTimeoutMs } : {}),
+    ...(options?.signal ? { signal: options.signal } : {}),
+  });
+  if (sdkInt === undefined || !CLEAN_ROOM_SUPPORTED_SDK_LEVELS.includes(sdkInt)) {
+    throw new ClipboardHelperError('UNSUPPORTED_API_LEVEL', UNSUPPORTED_SDK_LEVEL_MESSAGE);
+  }
+}
+
 async function ensureDeployerSafe(
   targetDeployer: DexDeployer,
   bridge: AdbBridge,
@@ -313,6 +336,8 @@ async function setClipboardWithStdinWithAllowlist(
   }
 
   const validated = validateCleanRoomArtifactWithAllowlist(artifact, allowlist);
+  // Enforce Android API 34 support boundary strictly before DEX deployment or clipboard mutation.
+  await assertSupportedCleanRoomSdk(bridge, serial, options);
   const targetDeployer = getOrCreateCleanRoomDeployer(validated);
   const dexOptions = options ? { deadlineAt: options.deadlineAt, signal: options.signal } : undefined;
   await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions);
@@ -543,6 +568,21 @@ async function clearClipboardDetailWithAllowlist(
   }
 
   const validated = validateCleanRoomArtifactWithAllowlist(artifact, allowlist);
+  try {
+    await assertSupportedCleanRoomSdk(bridge, serial, options);
+  } catch (err) {
+    if (err instanceof ClipboardHelperError && err.code === 'UNSUPPORTED_API_LEVEL') {
+      return { status: 'UNSUPPORTED', reason: 'UNSUPPORTED_API_LEVEL' };
+    }
+    if (isAbortError(err) || options?.signal?.aborted || (hasBudget && remainingMs() <= 0)) {
+      return { status: 'UNCONFIRMED', reason: 'TIMEOUT' };
+    }
+    const msg = err instanceof Error ? err.message : '';
+    if (UNREACHABLE_DEVICE_REGEX.test(msg)) {
+      return { status: 'UNCONFIRMED', reason: 'DISCONNECTED' };
+    }
+    return { status: 'UNCONFIRMED', reason: 'AMBIGUOUS_WRITE' };
+  }
   const targetDeployer = getOrCreateCleanRoomDeployer(validated);
   try {
     const dexOptions = options ? { deadlineAt: options.deadlineAt, signal: options.signal } : undefined;
@@ -690,6 +730,9 @@ async function recoverAfterAmbiguousSetWithAllowlist(
   if (clearDetail.reason === 'SHELL_V2_UNAVAILABLE') {
     return { status: 'UNSUPPORTED', reason: 'SHELL_V2_UNAVAILABLE' };
   }
+  if (clearDetail.reason === 'UNSUPPORTED_API_LEVEL') {
+    return { status: 'UNSUPPORTED', reason: 'UNSUPPORTED_API_LEVEL' };
+  }
   if (
     clearDetail.status === 'UNCONFIRMED' &&
     clearDetail.reason === 'TIMEOUT' &&
@@ -765,14 +808,15 @@ export class ClipboardHelper {
     return matched.length === 1 ? matched[0] : 'FAILED';
   }
 
-  /**
-   * Validates a clean-room DEX artifact candidate against the immutable trusted production allowlist,
-   * strict size bounds, canonical Base64 encoding, DEX header magic, and legacy-digest rejection.
-   */
+  /** Returns true when the internal production target selector routes clipboard injection to clean-room DEX 038. */
   static isCleanRoomTargetActive(): boolean {
     return ACTIVE_CLIP_TARGET === 'cleanRoom';
   }
 
+  /**
+   * Validates a clean-room DEX artifact candidate against the immutable trusted production allowlist,
+   * strict size bounds, canonical Base64 encoding, DEX header magic, and legacy-digest rejection.
+   */
   static validateCleanRoomArtifact(artifact: CleanRoomDexArtifact | undefined): void {
     validateCleanRoomArtifactWithAllowlist(
       artifact ?? getInternalCleanRoomCandidate(),

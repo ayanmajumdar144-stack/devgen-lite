@@ -10,10 +10,10 @@ import { verifyEmbeddedDexManifest, verifyProductionTargetConsistency } from './
 const ROOT = path.resolve(import.meta.dirname, '..');
 const MANIFEST_PATH = path.join(ROOT, 'android-helpers', 'dex-manifest.json');
 
-test('verifyCleanRoomManifest passes for matching sha256, byteSize, and dexVersion while status is ci_reproducible_pending_device_validation', () => {
+test('verifyCleanRoomManifest passes for matching sha256, byteSize, and dexVersion while status is promoted_android14_shell_v2_fail_closed', () => {
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
   const cleanRoom = manifest.helpers.DevGenClip.cleanRoom;
-  assert.equal(cleanRoom.status, 'ci_reproducible_pending_device_validation');
+  assert.equal(cleanRoom.status, 'promoted_android14_shell_v2_fail_closed');
 
   const result = verifyCleanRoomManifest(
     {
@@ -96,17 +96,9 @@ test('verifyCleanRoomManifest skips only when expected sha256 or byteSize is abs
   );
 });
 
-test('verifyEmbeddedDexManifest validates legacy helpers, inactive cleanRoom DEX 038, and production target consistency', () => {
+test('verifyEmbeddedDexManifest validates legacy helpers, promoted cleanRoom DEX 038, and production target consistency', () => {
   const results = verifyEmbeddedDexManifest();
   const byKey = new Map(results.map((entry) => [`${entry.name}:${entry.target}`, entry]));
-  assert.deepEqual(byKey.get('DevGenClip:legacyEmbedded'), {
-    name: 'DevGenClip',
-    target: 'legacyEmbedded',
-    status: 'verified',
-    dexVersion: '035',
-    byteSize: 2948,
-    sha256: '9e2edecee32ec680b32fc437db083f04a2d450c689eed0d9d629e141b898fe40',
-  });
   assert.deepEqual(byKey.get('DevGenClip:cleanRoom'), {
     name: 'DevGenClip',
     target: 'cleanRoom',
@@ -133,7 +125,7 @@ test('verifyEmbeddedDexManifest validates legacy helpers, inactive cleanRoom DEX
   });
 
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
-  assert.equal(manifest.helpers.DevGenClip.activeTarget, 'legacyEmbedded');
+  assert.equal(manifest.helpers.DevGenClip.activeTarget, 'cleanRoom');
   assert.equal(manifest.helpers.DevGenClip.cleanRoom.tsWrapper, 'src/touch/clean-room-clip-dex.ts');
   assert.equal(manifest.helpers.DevGenClip.cleanRoom.base64Constant, 'CLEAN_ROOM_CLIP_DEX_BASE64');
   assert.equal(manifest.helpers.DevGenInspect.legacyEmbedded.status, 'pinned_legacy_no_source');
@@ -336,6 +328,192 @@ test('verifyProductionTargetConsistency rejects drift between manifest activeTar
     assert.throws(
       () => verifyProductionTargetConsistency(tempRoot, makeManifest('legacyEmbedded')),
       /ACTIVE_CLIP_TARGET is "cleanRoom" but manifest activeTarget is "legacyEmbedded"/
+    );
+
+    // Clean-room strict policy checks
+    const cleanSha = 'b'.repeat(64);
+    const legacySha = 'c'.repeat(64);
+    const cleanManifest = (activeTarget = 'cleanRoom') => ({
+      helpers: {
+        DevGenClip: {
+          tsWrapper: 'src/touch/clipboard-helper.ts',
+          activeTarget,
+          legacyEmbedded: { sha256: legacySha },
+          cleanRoom: { sha256: cleanSha },
+        },
+      },
+    });
+    const deviceDir = path.join(tempRoot, 'src', 'device');
+    fs.mkdirSync(deviceDir, { recursive: true });
+    const engineFile = path.join(touchDir, 'touch-engine.ts');
+    const bridgeFile = path.join(deviceDir, 'adb-bridge.ts');
+    const validEngine = [
+      'const cleanRoomTargetActive = ClipboardHelper.isCleanRoomTargetActive();',
+      'try {',
+      '  setOk = await ClipboardHelper.setClipboardWithStdin();',
+      '} catch (err) {',
+      "  if (err.code === 'UNSUPPORTED_API_LEVEL') { const d = { reason: 'UNSUPPORTED_API_LEVEL' }; throw new TextInputError('CLIPBOARD_HELPER_FAILED', err.message); }",
+      "  if (err.message === SHELL_V2_UNAVAILABLE_MESSAGE) { const d = { reason: 'SHELL_V2_UNAVAILABLE' }; throw new TextInputError('CLIPBOARD_HELPER_FAILED', err.message); }",
+      '      }',
+      '      if (setOk) {}',
+    ].join('\n');
+    const validBridge =
+      'export const CLEAN_ROOM_SUPPORTED_SDK_LEVELS: readonly number[] = Object.freeze([34]);\n' +
+      'if (!hasShellV2) { throw new Error(SHELL_V2_UNAVAILABLE_MESSAGE); }\n';
+    const writeCleanWrapper = (entries, setBody, clearBody) => {
+      const defaultSetBody = 'await assertSupportedCleanRoomSdk(bridge, serial, options); await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions);';
+      const defaultClearBody = 'await assertSupportedCleanRoomSdk(bridge, serial, options); await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions);';
+      fs.writeFileSync(
+        wrapperFile,
+        `const ACTIVE_CLIP_TARGET: 'legacyEmbedded' | 'cleanRoom' = 'cleanRoom';\n` +
+        `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([${entries}]);\n` +
+        `async function setClipboardWithStdinWithAllowlist() { ${setBody ?? defaultSetBody} }\n` +
+        `async function clearClipboardDetailWithAllowlist() { ${clearBody ?? defaultClearBody} }\n` +
+        `class ClipboardHelper { static async setClipboard() { await ensureDeployerSafe(legacyDeployer, b, s); } }\n`,
+        'utf8'
+      );
+    };
+    fs.writeFileSync(engineFile, validEngine, 'utf8');
+    fs.writeFileSync(bridgeFile, validBridge, 'utf8');
+
+    // Valid promoted cleanRoom config passes
+    writeCleanWrapper(`'${cleanSha}'`);
+    assert.deepEqual(verifyProductionTargetConsistency(tempRoot, cleanManifest()), {
+      activeTarget: 'cleanRoom',
+      allowlistEmpty: false,
+      allowlistCount: 1,
+    });
+
+    // Wrong allowlist hash fails
+    writeCleanWrapper(`'${'d'.repeat(64)}'`);
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+      /must contain exactly/
+    );
+
+    // Extra allowlist hash fails
+    writeCleanWrapper(`'${cleanSha}', '${'d'.repeat(64)}'`);
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+      /must contain exactly/
+    );
+
+    // Legacy hash in clean-room allowlist fails
+    writeCleanWrapper(`'${legacySha}'`);
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+      /must never contain the legacyEmbedded SHA-256/
+    );
+
+    // Non-hex / wildcard entry fails
+    writeCleanWrapper(`'*'`);
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+      /Invalid TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST entry/
+    );
+
+    // Malformed empty allowlist entries fail closed
+    for (const malformed of [',', ',,', `'${cleanSha}',,`, `'${cleanSha}', , '${cleanSha}'`, `, '${cleanSha}'`]) {
+      writeCleanWrapper(malformed);
+      assert.throws(
+        () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+        /malformed empty entry/,
+        `expected malformed allowlist [${malformed}] to be rejected`
+      );
+    }
+
+    // Single trailing comma after valid SHA-256 passes
+    writeCleanWrapper(`'${cleanSha}',`);
+    assert.deepEqual(verifyProductionTargetConsistency(tempRoot, cleanManifest()), {
+      activeTarget: 'cleanRoom',
+      allowlistEmpty: false,
+      allowlistCount: 1,
+    });
+
+    // Widened or missing API-level boundary fails
+    fs.writeFileSync(
+      bridgeFile,
+      validBridge.replace('[34]', '[33, 34]'),
+      'utf8'
+    );
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+      /CLEAN_ROOM_SUPPORTED_SDK_LEVELS/
+    );
+    fs.writeFileSync(bridgeFile, validBridge, 'utf8');
+
+    // SDK check placed AFTER DEX deployment in SET path fails
+    writeCleanWrapper(
+      `'${cleanSha}'`,
+      'await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions); await assertSupportedCleanRoomSdk(bridge, serial, options);'
+    );
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+      /setClipboardWithStdinWithAllowlist\(\) must enforce assertSupportedCleanRoomSdk strictly before ensureDeployerSafe/
+    );
+
+    // Missing API-level check in CLEAR path fails
+    writeCleanWrapper(
+      `'${cleanSha}'`,
+      undefined,
+      'await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions);'
+    );
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+      /clearClipboardDetailWithAllowlist\(\) must enforce assertSupportedCleanRoomSdk strictly before ensureDeployerSafe/
+    );
+
+    // API-level check placed AFTER DEX deployment in CLEAR path fails
+    writeCleanWrapper(
+      `'${cleanSha}'`,
+      undefined,
+      'await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions); await assertSupportedCleanRoomSdk(bridge, serial, options);'
+    );
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+      /clearClipboardDetailWithAllowlist\(\) must enforce assertSupportedCleanRoomSdk strictly before ensureDeployerSafe/
+    );
+    writeCleanWrapper(`'${cleanSha}'`);
+
+    // Missing UNSUPPORTED_API_LEVEL handling in TouchEngine fails
+    fs.writeFileSync(
+      engineFile,
+      validEngine.replace("err.code === 'UNSUPPORTED_API_LEVEL'", "false"),
+      'utf8'
+    );
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+      /UNSUPPORTED_API_LEVEL/
+    );
+
+    // Missing isCleanRoomTargetActive routing fails
+    writeCleanWrapper(`'${cleanSha}'`);
+    fs.writeFileSync(engineFile, validEngine.replace('ClipboardHelper.isCleanRoomTargetActive()', 'true'), 'utf8');
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+      /isCleanRoomTargetActive/
+    );
+
+    // Silent legacy fallback inside clean-room catch fails
+    fs.writeFileSync(
+      engineFile,
+      validEngine.replace(
+        "if (err.message === SHELL_V2_UNAVAILABLE_MESSAGE)",
+        "ClipboardHelper.setClipboard(b, t, s); if (err.message === SHELL_V2_UNAVAILABLE_MESSAGE)"
+      ),
+      'utf8'
+    );
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+      /never silently fall back/
+    );
+
+    // Missing SHELL_V2_UNAVAILABLE throw in AdbBridge fails
+    fs.writeFileSync(engineFile, validEngine, 'utf8');
+    fs.writeFileSync(bridgeFile, 'if (!hasShellV2) { return { stdout: "", stderr: "", exitCode: 1 }; }\n', 'utf8');
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+      /SHELL_V2_UNAVAILABLE_MESSAGE/
     );
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });

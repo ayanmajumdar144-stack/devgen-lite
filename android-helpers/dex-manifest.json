@@ -13,14 +13,14 @@
       "source": "android-helpers/src/devgen/DevGenClip.java",
       "tsWrapper": "src/touch/clipboard-helper.ts",
       "base64Constant": "DEVGEN_LITE_CLIP_DEX_BASE64",
-      "activeTarget": "legacyEmbedded",
+      "activeTarget": "cleanRoom",
       "legacyEmbedded": {
         "dexVersion": "035",
         "byteSize": 2948,
         "sha256": "9e2edecee32ec680b32fc437db083f04a2d450c689eed0d9d629e141b898fe40"
       },
       "cleanRoom": {
-        "status": "ci_reproducible_pending_device_validation",
+        "status": "promoted_android14_shell_v2_fail_closed",
         "tsWrapper": "src/touch/clean-room-clip-dex.ts",
         "base64Constant": "CLEAN_ROOM_CLIP_DEX_BASE64",
         "dexVersion": "038",
