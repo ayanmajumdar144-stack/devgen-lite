@@ -5213,4 +5213,56 @@ test('Gate 4 Task 4: bounded recovery timeout budget, clamping, AbortSignal, she
     assert.match(legacyPathUsed, /^CLASSPATH=\/data\/local\/tmp\/devgen-lite-clip\.dex app_process/);
     assert.equal(legacyTimeoutSeen, undefined, 'legacy setClipboard timeout must stay unchanged');
   }
+
+  // 11. Non-positive timeout edge cases: no subprocess spawned for uncached supportsShellV2 or executeShellWithStdinResult; cached fast path preserved
+  {
+    const bridge = new AdbBridge({ adbPath: '__DISABLED__', defaultTimeoutMs: 15000 });
+    let execCalls = 0;
+    bridge.exec = async () => {
+      execCalls++;
+      return 'shell_v2\n';
+    };
+
+    for (const badTimeout of [0, -1, -250]) {
+      await assert.rejects(
+        bridge.supportsShellV2('g4-t4-nonpos', { timeoutMs: badTimeout }),
+        /^Error: ADB command timed out after 0ms \[sensitive payload omitted\]$/
+      );
+      await assert.rejects(
+        bridge.executeShellWithStdinResult('g4-t4-nonpos', 'ps -ef', Buffer.alloc(0), badTimeout, true),
+        /^Error: ADB command timed out after 0ms \[sensitive payload omitted\]$/
+      );
+    }
+    assert.equal(execCalls, 0, 'non-positive timeout must not spawn capability probe or shell subprocess');
+
+    // Warm cache with a valid positive timeout, then verify cached fast path still succeeds with timeoutMs: 0
+    assert.equal(await bridge.supportsShellV2('g4-t4-nonpos', { timeoutMs: 500 }), true);
+    assert.equal(execCalls, 1);
+    assert.equal(await bridge.supportsShellV2('g4-t4-nonpos', { timeoutMs: 0 }), true);
+    assert.equal(execCalls, 1, 'cached capability fast path must not re-probe even with timeoutMs: 0');
+
+    // Positive timeout > 5000ms still clamps to 5000ms for uncached supportsShellV2
+    let clampedSeen: number | undefined;
+    bridge.exec = async (_args, timeoutMs) => {
+      clampedSeen = timeoutMs;
+      return 'shell_v2\n';
+    };
+    assert.equal(await bridge.supportsShellV2('g4-t4-clamp-max', { timeoutMs: 9000 }), true);
+    assert.equal(clampedSeen, 5000, 'positive probe timeout > 5000ms must remain clamped to 5000ms');
+
+    // executeShellWithStdinResult with non-positive timeout rejects before calling supportsShellV2 even when overridden
+    let probeCalls = 0;
+    const probeGuardBridge = new AdbBridge({ adbPath: '__DISABLED__', defaultTimeoutMs: 15000 });
+    probeGuardBridge.supportsShellV2 = async () => {
+      probeCalls++;
+      return true;
+    };
+    for (const badTimeout of [0, -50]) {
+      await assert.rejects(
+        probeGuardBridge.executeShellWithStdinResult('g4-t4-no-probe', 'ps -ef', Buffer.alloc(0), badTimeout, true),
+        /^Error: ADB command timed out after 0ms \[sensitive payload omitted\]$/
+      );
+    }
+    assert.equal(probeCalls, 0, 'executeShellWithStdinResult must reject non-positive timeout before invoking supportsShellV2');
+  }
 });

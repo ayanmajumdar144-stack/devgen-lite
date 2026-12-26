@@ -517,7 +517,11 @@ export class AdbBridge {
     if (cached !== undefined) {
       return cached;
     }
-    const probeTimeout = options?.timeoutMs !== undefined ? Math.max(1, Math.min(5000, options.timeoutMs)) : 5000;
+    if (options?.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) {
+      const budgetMs = Number.isFinite(options.timeoutMs) ? Math.max(0, Math.trunc(options.timeoutMs)) : 0;
+      throw new Error(`ADB command timed out after ${budgetMs}ms [sensitive payload omitted]`);
+    }
+    const probeTimeout = options?.timeoutMs !== undefined ? Math.min(5000, options.timeoutMs) : 5000;
     const featuresOut = await this.exec(['-s', serial, 'features'], probeTimeout, true, options?.signal);
     const supported = parseShellV2Feature(featuresOut);
     this.shellV2Cache.set(serial, supported);
@@ -541,10 +545,14 @@ export class AdbBridge {
     if (signal?.aborted) {
       throw createAbortError(`ADB command aborted [${sensitive ? 'sensitive payload omitted' : command}]`);
     }
+    if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+      const budgetMs = Number.isFinite(timeoutMs) ? Math.max(0, Math.trunc(timeoutMs)) : 0;
+      const label = sensitive ? 'sensitive payload omitted' : buildShellV2StdinArgs(serial, command).join(' ');
+      throw new Error(`ADB command timed out after ${budgetMs}ms [${label}]`);
+    }
     const startedAt = Date.now();
-    const probeTimeout = timeoutMs !== undefined ? Math.max(1, timeoutMs) : undefined;
     const hasShellV2 = await this.supportsShellV2(serial, {
-      ...(probeTimeout !== undefined ? { timeoutMs: probeTimeout } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       ...(signal ? { signal } : {}),
     });
     if (!hasShellV2) {
