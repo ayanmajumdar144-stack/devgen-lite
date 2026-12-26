@@ -1,6 +1,6 @@
 {
   "name": "devgen-lite",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "DevGen Lite: Local MCP bridge for Android hierarchy observations, screen capture, gesture dispatch, motion profiling and device telemetry.",
   "type": "module",
   "main": "dist/mcp/index.js",
