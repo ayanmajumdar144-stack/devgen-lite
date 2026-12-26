@@ -25,6 +25,44 @@
         "byteSize": 8556,
         "sha256": "a421045dd0a8ab2e13f11eb6c31c4bff066e2add5d49b4b25594acbbd41cd231"
       }
+    },
+    "DevGenInspect": {
+      "source": null,
+      "tsWrapper": "src/touch/inspect-helper.ts",
+      "base64Constant": "DEVGEN_LITE_INSPECT_DEX_BASE64",
+      "activeTarget": "legacyEmbedded",
+      "legacyEmbedded": {
+        "status": "pinned_legacy_no_source",
+        "dexVersion": "035",
+        "byteSize": 5832,
+        "sha256": "a79147b2a7a71a95951d09f1950af429fdb7ee4041d2b31b89bded80a2886453",
+        "d8Version": "8.2.2-dev",
+        "compilationMode": "debug",
+        "minApi": 1,
+        "hasChecksums": false,
+        "sourceAvailable": false,
+        "reproducible": false,
+        "usesHiddenApiExemptions": true
+      }
+    },
+    "DevGenPinch": {
+      "source": null,
+      "tsWrapper": "src/touch/pinch-helper.ts",
+      "base64Constant": "DEVGEN_LITE_PINCH_DEX_BASE64",
+      "activeTarget": "legacyEmbedded",
+      "legacyEmbedded": {
+        "status": "pinned_legacy_no_source",
+        "dexVersion": "035",
+        "byteSize": 4268,
+        "sha256": "ecef011d7a31be8c27326b043163b0ab1707eb93cea9b5e34c3710a8f9650a3a",
+        "d8Version": "8.2.2-dev",
+        "compilationMode": "debug",
+        "minApi": 1,
+        "hasChecksums": false,
+        "sourceAvailable": false,
+        "reproducible": false,
+        "usesHiddenApiExemptions": false
+      }
     }
   }
 }

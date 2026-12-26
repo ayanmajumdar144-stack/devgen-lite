@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const MANIFEST_PATH = path.join(ROOT, 'android-helpers', 'dex-manifest.json');
@@ -91,6 +92,37 @@ function compileOnce(manifest, outRoot) {
   return { dexPath, bytes, dexVersion, sha256, byteSize: bytes.length };
 }
 
+/**
+ * Verifies a compiled clean-room DEX against expected manifest fields whenever both
+ * expected `sha256` and `byteSize` are populated, regardless of `cleanRoom.status`.
+ */
+export function verifyCleanRoomManifest(build, expected) {
+  if (!expected || expected.sha256 == null || expected.byteSize == null) {
+    return { checked: false, reason: 'missing_expected_manifest_values' };
+  }
+  if (
+    typeof expected.sha256 !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(expected.sha256) ||
+    !Number.isInteger(expected.byteSize) ||
+    expected.byteSize <= 0
+  ) {
+    throw new Error(
+      `Invalid clean-room DEX manifest values: sha256=${JSON.stringify(expected.sha256)}, byteSize=${JSON.stringify(expected.byteSize)}.`
+    );
+  }
+  if (build.sha256 !== expected.sha256 || build.byteSize !== expected.byteSize) {
+    throw new Error(
+      `DEX manifest mismatch: built ${build.sha256} (${build.byteSize} B), expected ${expected.sha256} (${expected.byteSize} B).`
+    );
+  }
+  if (expected.dexVersion !== undefined && build.dexVersion !== expected.dexVersion) {
+    throw new Error(
+      `DEX manifest version mismatch: built DEX ${build.dexVersion}, expected DEX ${expected.dexVersion}.`
+    );
+  }
+  return { checked: true };
+}
+
 function main() {
   const args = new Set(process.argv.slice(2));
   const checkReproducible = args.has('--check-reproducible');
@@ -131,14 +163,11 @@ function main() {
       console.log('Reproducibility check passed: Build A and Build B are byte-for-byte identical.');
     }
 
-    if (manifest.helpers.DevGenClip.cleanRoom.status === 'verified') {
-      const expected = manifest.helpers.DevGenClip.cleanRoom;
-      if (buildA.sha256 !== expected.sha256 || buildA.byteSize !== expected.byteSize) {
-        throw new Error(
-          `DEX manifest mismatch: built ${buildA.sha256} (${buildA.byteSize} B), expected ${expected.sha256} (${expected.byteSize} B).`
-        );
-      }
+    const manifestCheck = verifyCleanRoomManifest(buildA, manifest.helpers.DevGenClip.cleanRoom);
+    if (manifestCheck.checked) {
       console.log('Manifest verification passed.');
+    } else {
+      console.log(`Manifest verification skipped: ${manifestCheck.reason}.`);
     }
 
     if (outCopyPath) {
@@ -151,4 +180,8 @@ function main() {
   }
 }
 
-main();
+const isMainModule =
+  process.argv[1] !== undefined && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isMainModule) {
+  main();
+}
