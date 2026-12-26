@@ -1,4 +1,4 @@
-import { AdbBridge, dominantPackageOf } from '../device/adb-bridge.js';
+import { AdbBridge, SHELL_V2_UNAVAILABLE_MESSAGE, createAbortError, dominantPackageOf, isAbortError } from '../device/adb-bridge.js';
 import type { DeviceResolution, RefreshRateInfo } from '../types/device.js';
 import type {
   Point,
@@ -11,6 +11,9 @@ import type {
   PinchOptions,
   TextInputOptions,
   TextInputResult,
+  ClipboardClearStatus,
+  ClipboardCleanupDetail,
+  PasteVerificationStatus,
 } from '../types/gesture.js';
 import {
   applyHumanJitter,
@@ -29,10 +32,46 @@ import {
   ClipboardHelper,
   ClipboardHelperError,
   type CleanRoomDexArtifact,
-  type ClipboardClearStatus,
 } from './clipboard-helper.js';
 import { PinchHelper } from './pinch-helper.js';
 import { UiNodeFinder } from './ui-node-finder.js';
+
+const VERIFY_EMPTY_RETRY_DELAY_MS = 250;
+const VERIFY_TOTAL_CAP_MS = 1500;
+
+export type TextInputErrorCode =
+  | 'INPUT_VERIFICATION_FAILED'
+  | 'PASTE_FAILED'
+  | 'AMBIGUOUS_SET'
+  | 'CLIPBOARD_HELPER_FAILED';
+
+/**
+ * Typed, content-free error thrown by TouchEngine.inputText() after any applicable
+ * nonce-guarded cleanup, preserving paste-verification and cleanup diagnostics.
+ */
+export class TextInputError extends Error {
+  readonly code: TextInputErrorCode;
+  readonly pasteVerification?: PasteVerificationStatus;
+  readonly clipboardCleanup?: ClipboardClearStatus;
+  readonly clipboardCleanupDetail?: ClipboardCleanupDetail;
+
+  constructor(
+    code: TextInputErrorCode,
+    message: string,
+    diagnostics?: {
+      pasteVerification?: PasteVerificationStatus;
+      clipboardCleanup?: ClipboardClearStatus;
+      clipboardCleanupDetail?: ClipboardCleanupDetail;
+    }
+  ) {
+    super(message);
+    this.name = 'TextInputError';
+    this.code = code;
+    this.pasteVerification = diagnostics?.pasteVerification;
+    this.clipboardCleanup = diagnostics?.clipboardCleanup;
+    this.clipboardCleanupDetail = diagnostics?.clipboardCleanupDetail;
+  }
+}
 
 /**
  * Types a multiline payload one line at a time, pressing ENTER between lines so the device receives
@@ -622,11 +661,29 @@ export class TouchEngine {
     this.bridge.invalidateHierarchyCache(activeSerial);
 
     let injectedViaClipboard = false;
+    let shouldClear = false;
+    let activeNonce: string | undefined;
     let clipboardCleanup: ClipboardClearStatus | undefined;
+    let clipboardCleanupDetail: ClipboardCleanupDetail | undefined;
+
+    const runCleanRoomClear = async (): Promise<ClipboardCleanupDetail> => {
+      if (!activeNonce) {
+        return { status: 'FAILED', reason: 'UNRECOGNIZED_OUTPUT' };
+      }
+      try {
+        return await ClipboardHelper.clearClipboardWithDetail(
+          this.bridge,
+          activeSerial,
+          activeNonce,
+          cleanRoomSnapshot
+        );
+      } catch {
+        return { status: 'UNCONFIRMED', reason: 'AMBIGUOUS_WRITE' };
+      }
+    };
 
     if (requiresClipboardPaste) {
-      // Inject Unicode / multilingual text via devgen-lite-clip.dex clipboard helper
-      // and paste using KEYCODE_PASTE (279) to keep soft keyboard open and active.
+      // Inject Unicode / multilingual text via clipboard helper and paste using KEYCODE_PASTE (279).
       const nonce = useCleanRoom ? ClipboardHelper.generateNonce() : undefined;
       let setOk = false;
       try {
@@ -641,6 +698,34 @@ export class TouchEngine {
           : await ClipboardHelper.setClipboard(this.bridge, normalizedText, activeSerial);
       } catch (err) {
         if (err instanceof ClipboardHelperError) {
+          if (nonce && err.code === 'HELPER_EXECUTION_FAILED') {
+            if (err.message === SHELL_V2_UNAVAILABLE_MESSAGE) {
+              const detail: ClipboardCleanupDetail = {
+                status: 'UNSUPPORTED',
+                reason: 'SHELL_V2_UNAVAILABLE',
+              };
+              throw new TextInputError('CLIPBOARD_HELPER_FAILED', err.message, {
+                clipboardCleanup: detail.status,
+                clipboardCleanupDetail: detail,
+              });
+            }
+            // Ambiguous SET: never paste; perform bounded check + best-effort clear (stays UNCONFIRMED).
+            let recoveryDetail: ClipboardCleanupDetail;
+            try {
+              recoveryDetail = await ClipboardHelper.recoverAfterAmbiguousSet(
+                this.bridge,
+                activeSerial,
+                nonce,
+                cleanRoomSnapshot
+              );
+            } catch {
+              recoveryDetail = { status: 'UNCONFIRMED', reason: 'AMBIGUOUS_WRITE' };
+            }
+            throw new TextInputError('AMBIGUOUS_SET', err.message, {
+              clipboardCleanup: recoveryDetail.status,
+              clipboardCleanupDetail: recoveryDetail,
+            });
+          }
           throw err;
         }
         throw new Error(
@@ -649,45 +734,21 @@ export class TouchEngine {
       }
 
       if (setOk) {
-        const shouldClear = Boolean(nonce) && options.clearClipboardAfterPaste !== false;
+        activeNonce = nonce;
+        shouldClear = Boolean(nonce) && options.clearClipboardAfterPaste !== false;
         try {
           await this.bridge.executeShell(activeSerial, 'input keyevent 279');
           injectedViaClipboard = true;
         } catch (pasteErr) {
-          if (shouldClear && nonce) {
-            let failureCleanup: ClipboardClearStatus;
-            try {
-              failureCleanup = await ClipboardHelper.clearClipboard(
-                this.bridge,
-                activeSerial,
-                nonce,
-                cleanRoomSnapshot
-              );
-            } catch {
-              failureCleanup = 'FAILED';
-            }
+          if (shouldClear && activeNonce) {
+            const failureDetail = await runCleanRoomClear();
             const baseMsg = pasteErr instanceof Error ? pasteErr.message : String(pasteErr);
-            throw new Error(`${baseMsg} [Clipboard cleanup: ${failureCleanup}]`);
+            throw new TextInputError('PASTE_FAILED', `${baseMsg} [Clipboard cleanup: ${failureDetail.status}]`, {
+              clipboardCleanup: failureDetail.status,
+              clipboardCleanupDetail: failureDetail,
+            });
           }
           throw pasteErr;
-        }
-
-        if (shouldClear && nonce) {
-          const rawDelay = options.clipboardCleanupDelayMs ?? 350;
-          const clampedDelay = Number.isFinite(rawDelay) ? Math.min(5000, Math.max(0, Math.round(rawDelay))) : 350;
-          if (clampedDelay > 0) {
-            await new Promise((r) => setTimeout(r, clampedDelay));
-          }
-          try {
-            clipboardCleanup = await ClipboardHelper.clearClipboard(
-              this.bridge,
-              activeSerial,
-              nonce,
-              cleanRoomSnapshot
-            );
-          } catch {
-            clipboardCleanup = 'FAILED';
-          }
         }
       } else {
         throw new Error(
@@ -698,72 +759,192 @@ export class TouchEngine {
       await typeLinesWithEnter(this.bridge, activeSerial, lines);
     }
 
+    let pasteVerification: PasteVerificationStatus = 'UNVERIFIABLE';
     let verificationNote = ' [Input observation: UNVERIFIABLE — no focused input field was observed]';
     const trimmedExpected = normalizedText.trim();
+    const nfcTrimmedExpected = normalizedText.normalize('NFC').trim();
     let verificationSnapshot: TextInputResult['verificationSnapshot'];
+    let pendingVerificationError: TextInputError | undefined;
 
     const shouldVerify = options.verifyDelivery !== false;
 
-    if (shouldVerify) {
-      // Observe field contents before optional keyboard dismissal; a post-read cannot prove delivery.
-      try {
-        const xml = await this.bridge.dumpUiHierarchy(activeSerial, { forceFresh: true });
-        if (xml.includes('<hierarchy')) {
-          verificationSnapshot = {
-            serial: activeSerial,
-            xml: UiNodeFinder.redactInputFieldText(xml),
-            timestamp: Date.now(),
-            redacted: true,
-          };
-        }
-        const focusedField = UiNodeFinder.findFocusedInput(xml, options.packageName);
-        if (focusedField) {
-          const actualText = focusedField.text || '';
-          const lowerActual = actualText.toLowerCase();
-          const lowerExpected = trimmedExpected.toLowerCase();
-          const stripFormatting = (s: string) => s.replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
-          const strippedActual = stripFormatting(actualText);
-          const strippedExpected = stripFormatting(trimmedExpected);
+    try {
+      if (shouldVerify) {
+        // Hybrid verification-first lifecycle: observe field contents BEFORE cleanup or keyboard dismissal.
+        // Owner decision: allow exactly one 250ms retry on a transiently empty focused field within 1500ms total wall-clock deadline.
+        const verifyStartedAt = Date.now();
+        const verifyDeadlineAt = verifyStartedAt + VERIFY_TOTAL_CAP_MS;
+        let retriedEmpty = false;
+        const dumpWithDeadline = async (
+          remainingMs: number
+        ): Promise<{ timedOut: true } | { timedOut: false; xml: string }> => {
+          if (remainingMs <= 0) return { timedOut: true };
+          const controller = new AbortController();
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let timedOut = false;
+          const abortPromise = new Promise<{ timedOut: true }>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              controller.abort(createAbortError('Verification deadline exceeded'));
+              resolve({ timedOut: true });
+            }, remainingMs);
+          });
+          const dumpPromise = this.bridge.dumpUiHierarchy(activeSerial, {
+            forceFresh: true,
+            signal: controller.signal,
+            deadlineAt: verifyDeadlineAt,
+          });
+          try {
+            const result = await Promise.race([
+              dumpPromise.then((xml) => ({ timedOut: false as const, xml })),
+              abortPromise,
+            ]);
+            if (timedOut || controller.signal.aborted || Date.now() >= verifyDeadlineAt) {
+              if (!controller.signal.aborted) {
+                controller.abort(createAbortError('Verification deadline exceeded'));
+              }
+              return { timedOut: true };
+            }
+            return result;
+          } catch (err) {
+            if (timedOut || controller.signal.aborted || isAbortError(err) || Date.now() >= verifyDeadlineAt) {
+              return { timedOut: true };
+            }
+            throw err;
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
+        };
+        try {
+          while (true) {
+            const remainingBeforeRead = verifyDeadlineAt - Date.now();
+            if (remainingBeforeRead <= 0) {
+              pasteVerification = 'UNVERIFIABLE';
+              verificationNote = ' [Input observation: UNVERIFIABLE — verification deadline exceeded; field contents and input delivery are unconfirmed]';
+              break;
+            }
+            const dumpResult = await dumpWithDeadline(remainingBeforeRead);
+            if (dumpResult.timedOut || Date.now() >= verifyDeadlineAt) {
+              pasteVerification = 'UNVERIFIABLE';
+              verificationNote = ' [Input observation: UNVERIFIABLE — verification deadline exceeded; field contents and input delivery are unconfirmed]';
+              break;
+            }
+            const xml = dumpResult.xml;
+            if (xml.includes('<hierarchy')) {
+              verificationSnapshot = {
+                serial: activeSerial,
+                xml: UiNodeFinder.redactInputFieldText(xml),
+                timestamp: Date.now(),
+                redacted: true,
+              };
+            }
+            const focusedField = UiNodeFinder.findFocusedInput(xml, options.packageName);
+            if (!focusedField) {
+              if (trimmedExpected.length > 0) {
+                pasteVerification = 'UNVERIFIABLE';
+                pendingVerificationError = new TextInputError(
+                  'INPUT_VERIFICATION_FAILED',
+                  'Input verification failed: No focused input field was detected.',
+                  { pasteVerification }
+                );
+              } else {
+                pasteVerification = 'UNVERIFIABLE';
+              }
+              break;
+            }
 
-          if (focusedField.password) {
-            // Android accessibility masks password fields (e.g. bullets or blank text)
-            verificationNote = ' [Input observation: MASKED_UNVERIFIABLE — password field content cannot establish input delivery or an exact match]';
-          } else if (actualText === normalizedText) {
-            verificationNote = ' [Input observation: EXACT_MATCH — observed field text equals the requested text; this does not independently establish input delivery]';
-          } else if (trimmedExpected.length === 0) {
-            verificationNote = ' [Input observation: UNVERIFIABLE — empty or whitespace-only payload has no exact field match]';
-          } else if (actualText.trim() === trimmedExpected) {
-            verificationNote = ' [Input observation: NORMALIZED_MATCH — trimming whitespace produces equal text; exact fidelity and input delivery are unconfirmed]';
-          } else if (trimmedExpected.length > 0 && actualText.includes(trimmedExpected)) {
-            verificationNote = ' [Input observation: SUBSTRING_MATCH — field contains the trimmed requested text; full-field equality and input delivery are unconfirmed]';
-          } else if (trimmedExpected.length > 0 && lowerActual.includes(lowerExpected)) {
-            verificationNote = ' [Input observation: NORMALIZED_MATCH — case-insensitive substring match only; exact fidelity and input delivery are unconfirmed]';
-          } else if (
-            strippedExpected.length > 0 &&
-            strippedActual.length > 0 &&
-            strippedActual.includes(strippedExpected)
-          ) {
-            verificationNote = ' [Input observation: NORMALIZED_MATCH — letter/digit-only case-insensitive substring match; punctuation, spacing, exact fidelity and input delivery are unconfirmed]';
-          } else if (trimmedExpected.length > 0) {
-            throw new Error(
+            const actualText = focusedField.text || '';
+            const nfcTrimmedActual = actualText.normalize('NFC').trim();
+
+            if (focusedField.password) {
+              // Android accessibility masks password fields (e.g. bullets or blank text)
+              pasteVerification = 'UNVERIFIABLE';
+              verificationNote = ' [Input observation: MASKED_UNVERIFIABLE — password field content cannot establish input delivery or an exact match]';
+              break;
+            }
+
+            if (actualText === normalizedText) {
+              pasteVerification = 'VERIFIED_EXACT';
+              verificationNote = ' [Input observation: EXACT_MATCH — observed field text equals the requested text; this does not independently establish input delivery]';
+              break;
+            }
+
+            if (trimmedExpected.length === 0) {
+              pasteVerification = 'UNVERIFIABLE';
+              verificationNote = ' [Input observation: UNVERIFIABLE — empty or whitespace-only payload has no exact field match]';
+              break;
+            }
+
+            // Strict full-field normalization only — substring matches NEVER qualify as VERIFIED_NORMALIZED.
+            if (
+              nfcTrimmedActual === nfcTrimmedExpected ||
+              nfcTrimmedActual.toLowerCase() === nfcTrimmedExpected.toLowerCase()
+            ) {
+              pasteVerification = 'VERIFIED_NORMALIZED';
+              verificationNote = ' [Input observation: NORMALIZED_MATCH — full-field NFC/trimmed/case-folded equality only; exact fidelity and input delivery are unconfirmed]';
+              break;
+            }
+
+            if (actualText.length === 0 && !retriedEmpty) {
+              const remainingForRetry = verifyDeadlineAt - Date.now();
+              if (remainingForRetry > VERIFY_EMPTY_RETRY_DELAY_MS) {
+                retriedEmpty = true;
+                await new Promise((r) => setTimeout(r, VERIFY_EMPTY_RETRY_DELAY_MS));
+                continue;
+              }
+              pasteVerification = 'UNVERIFIABLE';
+              verificationNote = ' [Input observation: UNVERIFIABLE — insufficient verification budget remaining for retry; field contents and input delivery are unconfirmed]';
+              break;
+            }
+
+            pasteVerification = 'MISMATCHED';
+            pendingVerificationError = new TextInputError(
+              'INPUT_VERIFICATION_FAILED',
               actualText.length === 0
                 ? 'Input verification failed: Focused field was empty.'
-                : 'Input verification failed: Focused field content did not match.'
+                : 'Input verification failed: Focused field content did not match.',
+              { pasteVerification }
             );
+            break;
           }
-        } else if (trimmedExpected.length > 0) {
-          throw new Error(
-            'Input verification failed: No focused input field was detected.'
-          );
+        } catch (err) {
+          if (err instanceof TextInputError) {
+            pendingVerificationError = err;
+          } else {
+            pasteVerification = 'UNVERIFIABLE';
+            verificationNote = ' [Input observation: UNVERIFIABLE — hierarchy reading failed; field contents and input delivery are unconfirmed]';
+          }
         }
-      } catch (err) {
-        if (err instanceof Error && err.message.startsWith('Input verification failed:')) {
-          throw err;
+      } else {
+        pasteVerification = 'FAST_PATH_NOT_VERIFIED';
+        verificationNote = ' [Input delivery: FAST_PATH_DISPATCHED — delivery verification dump bypassed for performance]';
+        if (shouldClear && activeNonce) {
+          const rawDelay = options.clipboardCleanupDelayMs ?? 350;
+          const clampedDelay = Number.isFinite(rawDelay) ? Math.min(5000, Math.max(0, Math.round(rawDelay))) : 350;
+          if (clampedDelay > 0) {
+            await new Promise((r) => setTimeout(r, clampedDelay));
+          }
         }
-        verificationNote = ' [Input observation: UNVERIFIABLE — hierarchy reading failed; field contents and input delivery are unconfirmed]';
       }
-    } else {
-      verificationNote = ' [Input delivery: FAST_PATH_DISPATCHED — delivery verification dump bypassed for performance]';
+    } finally {
+      if (shouldClear && activeNonce) {
+        clipboardCleanupDetail = await runCleanRoomClear();
+        clipboardCleanup = clipboardCleanupDetail.status;
+      }
+    }
+
+    if (pendingVerificationError) {
+      throw new TextInputError(
+        pendingVerificationError.code,
+        clipboardCleanup
+          ? `${pendingVerificationError.message} [Clipboard cleanup: ${clipboardCleanup}]`
+          : pendingVerificationError.message,
+        {
+          pasteVerification: pendingVerificationError.pasteVerification ?? pasteVerification,
+          ...(clipboardCleanup ? { clipboardCleanup } : {}),
+          ...(clipboardCleanupDetail ? { clipboardCleanupDetail } : {}),
+        }
+      );
     }
 
     // Dismiss soft keyboard after verification if requested, clearing the viewport and ensuring no trailing side-effects
@@ -787,8 +968,10 @@ export class TouchEngine {
     return {
       success: true,
       action: 'type',
+      pasteVerification,
       ...(verificationSnapshot ? { verificationSnapshot } : {}),
       ...(clipboardCleanup ? { clipboardCleanup } : {}),
+      ...(clipboardCleanupDetail ? { clipboardCleanupDetail } : {}),
       durationMs,
       target: {
         length: normalizedText.length,

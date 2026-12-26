@@ -1,6 +1,37 @@
 import type { HierarchySnapshot } from './device.js';
 import type { CleanRoomDexArtifact } from '../touch/clipboard-helper.js';
 
+export type ClipboardClearStatus = 'CLEARED' | 'SKIPPED_CHANGED' | 'UNSUPPORTED' | 'UNCONFIRMED' | 'FAILED';
+
+export type ClipboardCleanupReason =
+  | 'DEX_MISSING_OR_CORRUPT'
+  | 'SERVICE_UNAVAILABLE'
+  | 'UNSUPPORTED_CLEAR_SIGNATURE'
+  | 'INVOKE_FAILED'
+  | 'SHELL_V2_UNAVAILABLE'
+  | 'TIMEOUT'
+  | 'DISCONNECTED'
+  | 'UNRECOGNIZED_OUTPUT'
+  | 'AMBIGUOUS_OUTPUT'
+  | 'AMBIGUOUS_WRITE'
+  | 'REMOTE_SET_MAY_BE_ACTIVE'
+  | 'EMPTY_OR_REPLACED_AFTER_AMBIGUOUS_SET'
+  | 'BEST_EFFORT_CLEAR_OK_REMOTE_SET_AMBIGUOUS'
+  | 'BEST_EFFORT_CLEAR_FAILED_AFTER_AMBIGUOUS_SET';
+
+export interface ClipboardCleanupDetail {
+  readonly status: ClipboardClearStatus;
+  readonly reason?: ClipboardCleanupReason;
+  readonly exceptionClass?: string;
+}
+
+export type PasteVerificationStatus =
+  | 'VERIFIED_EXACT'
+  | 'VERIFIED_NORMALIZED'
+  | 'MISMATCHED'
+  | 'UNVERIFIABLE'
+  | 'FAST_PATH_NOT_VERIFIED';
+
 type TouchAction = 'tap' | 'press' | 'swipe' | 'flick' | 'type' | 'curved_swipe' | 'pinch';
 
 export interface Point {
@@ -18,8 +49,12 @@ export interface GestureResult {
 
 export interface TextInputResult extends GestureResult {
   verificationSnapshot?: HierarchySnapshot;
+  /** Distinct paste-delivery observation outcome (substring matches never qualify as verified). */
+  pasteVerification?: PasteVerificationStatus;
   /** Separate status of post-paste nonce-guarded clipboard cleanup when the clean-room protocol is active. */
-  clipboardCleanup?: 'CLEARED' | 'SKIPPED_CHANGED' | 'UNSUPPORTED' | 'FAILED';
+  clipboardCleanup?: ClipboardClearStatus;
+  /** Structured, content-free detail describing cleanup outcome or failure reason. */
+  clipboardCleanupDetail?: ClipboardCleanupDetail;
 }
 
 export interface TouchEngineOptions {

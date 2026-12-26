@@ -1,6 +1,8 @@
 import type { ServerContext, ToolResult } from './handler-context.js';
 import { collectContactEvidence, parseNumeric, describePostObservation, formatActionEvidence, describeBaselineProvenance, jsonCard, formatTouchEvidence, settlePayloadFields } from './handler-context.js';
 import { UiNodeFinder } from '../../touch/ui-node-finder.js';
+import { TextInputError } from '../../touch/touch-engine.js';
+import { FrictionLogger } from '../friction-logger.js';
 import type { Point } from '../../types/gesture.js';
 import type { ScreenContext } from '../../types/device.js';
 
@@ -465,12 +467,43 @@ export async function handleTouchTool(
             ctx.invalidateSettledFreshness(serial);
             const verifyDelivery = args.verifyDelivery !== false;
             const shouldSettle = args.settle !== false;
-            const result = await ctx.touchEngine.inputText(text, {
-              dismissKeyboard,
-              serial,
-              packageName: targetPackage,
-              verifyDelivery,
-            });
+            let result;
+            try {
+              result = await ctx.touchEngine.inputText(text, {
+                dismissKeyboard,
+                serial,
+                packageName: targetPackage,
+                verifyDelivery,
+              });
+            } catch (err) {
+              if (err instanceof TextInputError) {
+                const safeError = FrictionLogger.sanitizeError(err.message, args);
+                FrictionLogger.record({
+                  timestamp: new Date().toISOString(),
+                  toolName: name,
+                  errorMessage: safeError,
+                  type: 'ERROR',
+                  targetPackage,
+                  serial: typeof args.serial === 'string' ? args.serial : undefined,
+                  argsSummary: FrictionLogger.sanitizeArgs(args),
+                });
+                const errPayload = {
+                  action: 'input_text',
+                  success: false,
+                  code: err.code,
+                  error: safeError,
+                  payloadLength: text.length,
+                  characterCount: text.length,
+                  verificationPerformed: verifyDelivery,
+                  ...(err.pasteVerification ? { pasteVerification: err.pasteVerification } : {}),
+                  ...(err.clipboardCleanup ? { clipboardCleanup: err.clipboardCleanup } : {}),
+                  ...(err.clipboardCleanupDetail ? { clipboardCleanupDetail: err.clipboardCleanupDetail } : {}),
+                  summary: `❌ Text Injection Failed (${err.code}): ${safeError}`,
+                };
+                return { ...jsonCard(errPayload), isError: true };
+              }
+              throw err;
+            }
 
             let autoSubmitNote = '';
             if (isAutoSubmit) {
@@ -496,7 +529,9 @@ export async function handleTouchTool(
                 : undefined;
             const dispatchMethod = targetMeta?.method ?? 'unknown';
             const statusMatch = /Input (?:observation|delivery): ([A-Z_]+)/.exec(result.details);
-            const verificationStatus = statusMatch ? statusMatch[1] : (verifyDelivery ? 'UNKNOWN' : 'FAST_PATH_DISPATCHED');
+            const verificationStatus =
+              result.pasteVerification ??
+              (statusMatch ? statusMatch[1] : (verifyDelivery ? 'UNKNOWN' : 'FAST_PATH_NOT_VERIFIED'));
             const charLabel = `${text.length} char${text.length === 1 ? '' : 's'}`;
 
             const cardLines = [
@@ -513,6 +548,7 @@ export async function handleTouchTool(
               dispatchMethod,
               verificationPerformed: verifyDelivery,
               verificationStatus,
+              ...(result.pasteVerification ? { pasteVerification: result.pasteVerification } : {}),
               isAutoSubmit,
               dismissKeyboard,
               durationMs: result.durationMs,
@@ -521,6 +557,7 @@ export async function handleTouchTool(
               actionEvidence: formatActionEvidence(result.success, evidence.postObservation).trim(),
               details: result.details,
               ...(result.clipboardCleanup ? { clipboardCleanup: result.clipboardCleanup } : {}),
+              ...(result.clipboardCleanupDetail ? { clipboardCleanupDetail: result.clipboardCleanupDetail } : {}),
               autoSubmit: autoSubmitNote || undefined,
               ...settlePayloadFields(evidence),
               driftAlert: evidence.driftAlert || undefined,

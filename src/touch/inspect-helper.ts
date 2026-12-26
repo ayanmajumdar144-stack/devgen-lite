@@ -5,7 +5,7 @@
  * completely eliminating disk file write latency and uiautomator's 1000ms idle-wait penalty.
  */
 
-import type { AdbBridge } from '../device/adb-bridge.js';
+import { type AdbBridge, createAbortError, isAbortError, sleepAbortable } from '../device/adb-bridge.js';
 import { DexDeployer } from './dex-deployer.js';
 
 const DEVGEN_LITE_INSPECT_DEX_BASE64 =
@@ -18,16 +18,43 @@ export class InspectHelper {
    * Fast in-memory UI hierarchy dump using devgen-inspect.dex via app_process.
    * Dumps active window directly to stdout in sub-200ms without disk write latency.
    */
-  static async dumpHierarchy(bridge: AdbBridge, serial: string): Promise<string | undefined> {
-    await deployer.ensureDeployed(bridge, serial);
+  static async dumpHierarchy(
+    bridge: AdbBridge,
+    serial: string,
+    options?: { signal?: AbortSignal; deadlineAt?: number }
+  ): Promise<string | undefined> {
+    const signal = options?.signal;
+    const deadlineAt = options?.deadlineAt;
+    const isExpired = (): boolean => deadlineAt !== undefined && Date.now() >= deadlineAt;
+    const ensureActive = (): void => {
+      if (signal?.aborted) {
+        throw createAbortError('Inspect hierarchy dump aborted');
+      }
+      if (isExpired()) {
+        throw createAbortError('Inspect hierarchy dump deadline exceeded');
+      }
+    };
+
+    ensureActive();
+    await deployer.ensureDeployed(bridge, serial, { signal, deadlineAt });
+    ensureActive();
 
     const cmd = `CLASSPATH=${REMOTE_INSPECT_DEX_PATH} app_process /data/local/tmp devgen.DevGenInspect`;
     for (let attempt = 0; attempt < 3; attempt++) {
+      ensureActive();
       if (attempt > 0) {
-        await new Promise((r) => setTimeout(r, 75));
+        if (deadlineAt !== undefined && deadlineAt - Date.now() <= 75) {
+          throw createAbortError('Inspect hierarchy dump deadline exceeded');
+        }
+        await sleepAbortable(75, signal);
+        ensureActive();
       }
+      const timeoutMs = deadlineAt !== undefined
+        ? Math.max(1, Math.min(3000, deadlineAt - Date.now()))
+        : 3000;
       try {
-        const out = await bridge.executeShell(serial, cmd, 3000);
+        const out = await bridge.executeShell(serial, cmd, timeoutMs, false, signal);
+        ensureActive();
         if (out && out.includes('<hierarchy')) {
           return out.slice(out.indexOf('<hierarchy')).trim();
         }
@@ -36,6 +63,9 @@ export class InspectHelper {
           return undefined;
         }
       } catch (err) {
+        if (signal?.aborted || isAbortError(err) || isExpired()) {
+          throw isAbortError(err) ? err : createAbortError('Inspect hierarchy dump deadline exceeded');
+        }
         if (err instanceof Error && DexDeployer.isMissingOrCorruptDexError(err.message)) {
           deployer.clearDeploymentCache(serial);
           return undefined;

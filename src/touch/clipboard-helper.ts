@@ -8,6 +8,14 @@
 import crypto from 'node:crypto';
 import { AdbBridge, SHELL_V2_UNAVAILABLE_MESSAGE, type ShellExecutionResult } from '../device/adb-bridge.js';
 import { DexDeployer, DexDeploymentError } from './dex-deployer.js';
+import { CLEAN_ROOM_CLIP_DEX_BASE64 } from './clean-room-clip-dex.js';
+import type {
+  ClipboardClearStatus,
+  ClipboardCleanupDetail,
+  ClipboardCleanupReason,
+} from '../types/gesture.js';
+
+export type { ClipboardClearStatus, ClipboardCleanupDetail, ClipboardCleanupReason };
 
 /** Strict UTF-8 byte cap for clipboard payloads dispatched to DevGenClip. */
 export const MAX_CLIPBOARD_BYTES = 65_536;
@@ -38,8 +46,6 @@ interface ValidatedCleanRoomArtifact {
   readonly expectedSha256: string;
   readonly remotePath: string;
 }
-
-export type ClipboardClearStatus = 'CLEARED' | 'SKIPPED_CHANGED' | 'UNSUPPORTED' | 'FAILED';
 
 export type ClipboardHelperErrorCode =
   | 'PAYLOAD_TOO_LARGE'
@@ -93,11 +99,26 @@ const LEGACY_CLIP_DEX_SHA256 = crypto
   .digest('hex');
 
 /**
+ * Internal production target selector locked to `legacyEmbedded` until a separately approved
+ * promotion PR populates `TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST`. Checked statically by verify-dex.mjs.
+ */
+const ACTIVE_CLIP_TARGET: 'legacyEmbedded' | 'cleanRoom' = 'legacyEmbedded';
+
+/**
  * Immutable, module-private allowlist of trusted clean-room DevGenClip SHA-256 digests.
  * Intentionally empty until a separately approved promotion updates android-helpers/dex-manifest.json
  * after Android API 26-35 verification. Never exposed or mutable through any public API.
  */
 const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([]);
+
+function getInternalCleanRoomCandidate(): CleanRoomDexArtifact | undefined {
+  if (ACTIVE_CLIP_TARGET !== 'cleanRoom') {
+    return undefined;
+  }
+  const decoded = Buffer.from(CLEAN_ROOM_CLIP_DEX_BASE64, 'base64');
+  const expectedSha256 = crypto.createHash('sha256').update(decoded).digest('hex');
+  return { base64: CLEAN_ROOM_CLIP_DEX_BASE64, expectedSha256 };
+}
 
 const legacyDeployer = new DexDeployer({
   remotePath: REMOTE_CLIP_DEX_PATH,
@@ -361,6 +382,165 @@ function toSanitizedExecutionError(
   return new ClipboardHelperError('HELPER_EXECUTION_FAILED', safeMessage);
 }
 
+const UNREACHABLE_DEVICE_REGEX = /no devices\/emulators found|device '[^']+' not found|device offline|device unauthorized/i;
+
+function parseAndroidPsEfRows(stdout: string): { ok: true; rows: Array<{ pid: number; ppid: number; cmd: string }> } | { ok: false } {
+  const rawLines = stdout.split(/\r?\n/).filter((l) => l.length > 0);
+  if (rawLines.length < 2) {
+    return { ok: false };
+  }
+  const headerMatches = [...rawLines[0].matchAll(/\S+/g)];
+  const cols = headerMatches.map((m) => ({ name: m[0].toUpperCase(), start: m.index ?? -1 }));
+  const pidIdx = cols.findIndex((c) => c.name === 'PID');
+  const ppidIdx = cols.findIndex((c) => c.name === 'PPID');
+  const lastCol = cols[cols.length - 1];
+  const cmdNames = new Set(['CMD', 'COMMAND', 'ARGS']);
+  if (pidIdx < 0 || ppidIdx < 0 || !lastCol || !cmdNames.has(lastCol.name) || lastCol.start < 0) {
+    return { ok: false };
+  }
+
+  const cmdStart = lastCol.start;
+  const rows: Array<{ pid: number; ppid: number; cmd: string }> = [];
+  const seenPids = new Set<number>();
+
+  for (let i = 1; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    if (line.length <= cmdStart) return { ok: false };
+    if (cmdStart > 0 && !/\s/.test(line[cmdStart - 1])) return { ok: false };
+    const prefixTokens = line.slice(0, cmdStart).trim().split(/\s+/);
+    if (prefixTokens.length !== cols.length - 1) return { ok: false };
+    const pid = Number(prefixTokens[pidIdx]);
+    const ppid = Number(prefixTokens[ppidIdx]);
+    if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(ppid) || ppid < 0 || seenPids.has(pid)) {
+      return { ok: false };
+    }
+    seenPids.add(pid);
+    rows.push({ pid, ppid, cmd: line.slice(cmdStart).trim() });
+  }
+  return { ok: true, rows };
+}
+
+function classifyRemoteSetMatch(rows: Array<{ pid: number; ppid: number; cmd: string }>, nonce: string): boolean {
+  for (const row of rows) {
+    const tokens = row.cmd.length > 0 ? row.cmd.split(/\s+/) : [];
+    const isExact =
+      tokens.length === 5 &&
+      /^(?:\/system\/bin\/)?app_process(?:32|64)?$/.test(tokens[0]) &&
+      tokens[1] === '/data/local/tmp' &&
+      tokens[2] === 'devgen.DevGenClip' &&
+      tokens[3] === 'set' &&
+      tokens[4] === nonce;
+    if (isExact || row.cmd.includes(nonce) || row.cmd.includes('devgen.DevGenClip')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseClearDetailFromResult(result: ShellExecutionResult): ClipboardCleanupDetail {
+  if (
+    DexDeployer.isMissingOrCorruptDexError(result.stdout) ||
+    DexDeployer.isMissingOrCorruptDexError(result.stderr)
+  ) {
+    return { status: 'FAILED', reason: 'DEX_MISSING_OR_CORRUPT' };
+  }
+  const structuredError = ClipboardHelper.parseStructuredError(result.stdout);
+  if (structuredError) {
+    if (structuredError.code === 'SERVICE_UNAVAILABLE') {
+      return { status: 'FAILED', reason: 'SERVICE_UNAVAILABLE' };
+    }
+    if (structuredError.code === 'INVOKE_FAILED') {
+      const m = /\(([A-Za-z0-9_$]+)\)\.$/.exec(structuredError.message);
+      return {
+        status: 'FAILED',
+        reason: 'INVOKE_FAILED',
+        ...(m ? { exceptionClass: m[1] } : {}),
+      };
+    }
+    return { status: 'FAILED', reason: 'UNRECOGNIZED_OUTPUT' };
+  }
+  if (
+    DexDeployer.hasHelperErrorMarker(result.stdout) ||
+    DexDeployer.hasHelperErrorMarker(result.stderr)
+  ) {
+    return { status: 'FAILED', reason: 'UNRECOGNIZED_OUTPUT' };
+  }
+  if (result.exitCode === null) {
+    return { status: 'UNCONFIRMED', reason: 'AMBIGUOUS_WRITE' };
+  }
+  if (result.exitCode !== 0) {
+    return { status: 'FAILED', reason: 'UNRECOGNIZED_OUTPUT' };
+  }
+
+  const matched: ClipboardCleanupDetail[] = [];
+  for (const rawLine of result.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === 'DEVGEN_CLIP_CLEAR_OK') matched.push({ status: 'CLEARED' });
+    else if (line === 'DEVGEN_CLIP_CLEAR_SKIPPED_CHANGED') matched.push({ status: 'SKIPPED_CHANGED' });
+    else if (line === 'DEVGEN_CLIP_CLEAR_UNSUPPORTED') {
+      matched.push({ status: 'UNSUPPORTED', reason: 'UNSUPPORTED_CLEAR_SIGNATURE' });
+    }
+  }
+  if (matched.length === 1) return matched[0];
+  if (matched.length > 1) return { status: 'FAILED', reason: 'AMBIGUOUS_OUTPUT' };
+  return { status: 'FAILED', reason: 'UNRECOGNIZED_OUTPUT' };
+}
+
+async function clearClipboardDetailWithAllowlist(
+  bridge: AdbBridge,
+  serial: string,
+  nonce: string,
+  artifact: CleanRoomDexArtifact | undefined,
+  allowlist: readonly string[]
+): Promise<ClipboardCleanupDetail> {
+  if (!ClipboardHelper.isValidNonce(nonce)) {
+    throw new ClipboardHelperError('INVALID_ARGS', 'Clipboard nonce must be 32 lowercase hex characters.');
+  }
+
+  const validated = validateCleanRoomArtifactWithAllowlist(artifact, allowlist);
+  const targetDeployer = getOrCreateCleanRoomDeployer(validated);
+  try {
+    await ensureDeployerSafe(targetDeployer, bridge, serial);
+  } catch (err) {
+    if (err instanceof ClipboardHelperError && err.code === 'DEX_INTEGRITY_FAILED') {
+      return { status: 'FAILED', reason: 'DEX_MISSING_OR_CORRUPT' };
+    }
+    const msg = err instanceof Error ? err.message : '';
+    if (UNREACHABLE_DEVICE_REGEX.test(msg)) {
+      return { status: 'UNCONFIRMED', reason: 'DISCONNECTED' };
+    }
+    return { status: 'FAILED', reason: 'DEX_MISSING_OR_CORRUPT' };
+  }
+
+  const cmd = `CLASSPATH=${validated.remotePath} app_process /data/local/tmp devgen.DevGenClip clear ${nonce}`;
+  try {
+    // Owner decision: require shell_v2 for structured cleanup (no weaker transport fallback).
+    const result = await bridge.executeShellWithStdinResult(serial, cmd, Buffer.alloc(0), undefined, true);
+    const detail = parseClearDetailFromResult(result);
+    if (detail.reason === 'DEX_MISSING_OR_CORRUPT') {
+      targetDeployer.clearDeploymentCache(serial);
+    }
+    return detail;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg === SHELL_V2_UNAVAILABLE_MESSAGE) {
+      return { status: 'UNSUPPORTED', reason: 'SHELL_V2_UNAVAILABLE' };
+    }
+    if (DexDeployer.isMissingOrCorruptDexError(msg)) {
+      targetDeployer.clearDeploymentCache(serial);
+      return { status: 'FAILED', reason: 'DEX_MISSING_OR_CORRUPT' };
+    }
+    if (SANITIZED_ADB_TIMEOUT_REGEX.test(msg)) {
+      return { status: 'UNCONFIRMED', reason: 'TIMEOUT' };
+    }
+    if (UNREACHABLE_DEVICE_REGEX.test(msg)) {
+      targetDeployer.clearDeploymentCache(serial);
+      return { status: 'UNCONFIRMED', reason: 'DISCONNECTED' };
+    }
+    return { status: 'UNCONFIRMED', reason: 'AMBIGUOUS_WRITE' };
+  }
+}
+
 async function clearClipboardWithAllowlist(
   bridge: AdbBridge,
   serial: string,
@@ -368,29 +548,68 @@ async function clearClipboardWithAllowlist(
   artifact: CleanRoomDexArtifact | undefined,
   allowlist: readonly string[]
 ): Promise<ClipboardClearStatus> {
+  const detail = await clearClipboardDetailWithAllowlist(bridge, serial, nonce, artifact, allowlist);
+  return detail.status;
+}
+
+async function recoverAfterAmbiguousSetWithAllowlist(
+  bridge: AdbBridge,
+  serial: string,
+  nonce: string,
+  artifact: CleanRoomDexArtifact | undefined,
+  allowlist: readonly string[]
+): Promise<ClipboardCleanupDetail> {
   if (!ClipboardHelper.isValidNonce(nonce)) {
     throw new ClipboardHelperError('INVALID_ARGS', 'Clipboard nonce must be 32 lowercase hex characters.');
   }
+  validateCleanRoomArtifactWithAllowlist(artifact, allowlist);
 
-  const validated = validateCleanRoomArtifactWithAllowlist(artifact, allowlist);
-  const targetDeployer = getOrCreateCleanRoomDeployer(validated);
-  await ensureDeployerSafe(targetDeployer, bridge, serial);
-
-  const cmd = `CLASSPATH=${validated.remotePath} app_process /data/local/tmp devgen.DevGenClip clear ${nonce}`;
+  // Bounded strict column-aligned ps -ef probe via shell_v2 (no grep / || true / fallback).
+  // Even zero matches in a single snapshot does NOT prove a late remote SET cannot finish later.
+  let psRes: ShellExecutionResult;
   try {
-    const out = await bridge.executeShell(serial, cmd, undefined, true);
-    if (DexDeployer.isMissingOrCorruptDexError(out)) {
-      targetDeployer.clearDeploymentCache(serial);
-      return 'FAILED';
-    }
-    return ClipboardHelper.parseClearStatus(out);
+    psRes = await bridge.executeShellWithStdinResult(serial, 'ps -ef', Buffer.alloc(0), 5000, true);
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
-    if (DexDeployer.isMissingOrCorruptDexError(msg)) {
-      targetDeployer.clearDeploymentCache(serial);
+    if (msg === SHELL_V2_UNAVAILABLE_MESSAGE) {
+      return { status: 'UNSUPPORTED', reason: 'SHELL_V2_UNAVAILABLE' };
     }
-    return 'FAILED';
+    if (SANITIZED_ADB_TIMEOUT_REGEX.test(msg)) {
+      return { status: 'UNCONFIRMED', reason: 'TIMEOUT' };
+    }
+    if (UNREACHABLE_DEVICE_REGEX.test(msg)) {
+      return { status: 'UNCONFIRMED', reason: 'DISCONNECTED' };
+    }
+    return { status: 'UNCONFIRMED', reason: 'AMBIGUOUS_WRITE' };
   }
+
+  if (psRes.exitCode !== 0) {
+    return { status: 'UNCONFIRMED', reason: 'AMBIGUOUS_WRITE' };
+  }
+  const parsedPs = parseAndroidPsEfRows(psRes.stdout);
+  if (!parsedPs.ok) {
+    return { status: 'UNCONFIRMED', reason: 'AMBIGUOUS_WRITE' };
+  }
+  if (classifyRemoteSetMatch(parsedPs.rows, nonce)) {
+    return { status: 'UNCONFIRMED', reason: 'REMOTE_SET_MAY_BE_ACTIVE' };
+  }
+
+  // Best-effort single nonce-guarded clear; outcome stays UNCONFIRMED while remote SET is ambiguous.
+  const clearDetail = await clearClipboardDetailWithAllowlist(bridge, serial, nonce, artifact, allowlist);
+  if (clearDetail.reason === 'SHELL_V2_UNAVAILABLE') {
+    return { status: 'UNSUPPORTED', reason: 'SHELL_V2_UNAVAILABLE' };
+  }
+  if (clearDetail.status === 'CLEARED') {
+    return { status: 'UNCONFIRMED', reason: 'BEST_EFFORT_CLEAR_OK_REMOTE_SET_AMBIGUOUS' };
+  }
+  if (clearDetail.status === 'SKIPPED_CHANGED') {
+    return { status: 'UNCONFIRMED', reason: 'EMPTY_OR_REPLACED_AFTER_AMBIGUOUS_SET' };
+  }
+  return {
+    status: 'UNCONFIRMED',
+    reason: 'BEST_EFFORT_CLEAR_FAILED_AFTER_AMBIGUOUS_SET',
+    ...(clearDetail.exceptionClass ? { exceptionClass: clearDetail.exceptionClass } : {}),
+  };
 }
 
 export class ClipboardHelper {
@@ -495,12 +714,33 @@ export class ClipboardHelper {
     nonce: string,
     cleanRoomDex?: CleanRoomDexArtifact
   ): Promise<boolean> {
+    const candidate = cleanRoomDex ?? getInternalCleanRoomCandidate();
     return setClipboardWithStdinWithAllowlist(
       bridge,
       text,
       serial,
       nonce,
-      cleanRoomDex,
+      candidate,
+      TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST
+    );
+  }
+
+  /**
+   * Clean-room metadata-only, nonce-guarded clipboard cleanup (`clear <nonce>`) returning
+   * structured content-free diagnostics via `shell_v2`.
+   */
+  static async clearClipboardWithDetail(
+    bridge: AdbBridge,
+    serial: string,
+    nonce: string,
+    cleanRoomDex?: CleanRoomDexArtifact
+  ): Promise<ClipboardCleanupDetail> {
+    const candidate = cleanRoomDex ?? getInternalCleanRoomCandidate();
+    return clearClipboardDetailWithAllowlist(
+      bridge,
+      serial,
+      nonce,
+      candidate,
       TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST
     );
   }
@@ -516,11 +756,32 @@ export class ClipboardHelper {
     nonce: string,
     cleanRoomDex?: CleanRoomDexArtifact
   ): Promise<ClipboardClearStatus> {
+    const candidate = cleanRoomDex ?? getInternalCleanRoomCandidate();
     return clearClipboardWithAllowlist(
       bridge,
       serial,
       nonce,
-      cleanRoomDex,
+      candidate,
+      TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST
+    );
+  }
+
+  /**
+   * Best-effort recovery after an ambiguous clean-room `set` transport error.
+   * Never reports confirmed `CLEARED` while remote `SET` completion remains ambiguous.
+   */
+  static async recoverAfterAmbiguousSet(
+    bridge: AdbBridge,
+    serial: string,
+    nonce: string,
+    cleanRoomDex?: CleanRoomDexArtifact
+  ): Promise<ClipboardCleanupDetail> {
+    const candidate = cleanRoomDex ?? getInternalCleanRoomCandidate();
+    return recoverAfterAmbiguousSetWithAllowlist(
+      bridge,
+      serial,
+      nonce,
+      candidate,
       TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST
     );
   }

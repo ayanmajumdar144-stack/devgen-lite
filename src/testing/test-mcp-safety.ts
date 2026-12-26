@@ -15,14 +15,16 @@ import {
   AdbBridge,
   SHELL_V2_UNAVAILABLE_MESSAGE,
   buildShellV2StdinArgs,
+  createAbortError,
   executeShellV2Process,
+  isAbortError,
   parseShellV2Feature,
 } from '../device/adb-bridge.js';
 import { DevGenLiteMcpServer } from '../mcp/server.js';
 import { assertTestRequestAllowed, OBSERVATION_TOOLS } from './mcp-test-policy.js';
 import { INTERACTION_SMOKE_REQUESTS, OBSERVATION_SMOKE_REQUESTS } from './mcp-smoke-plan.js';
 import { FrictionLogger } from '../mcp/friction-logger.js';
-import { TouchEngine } from '../touch/touch-engine.js';
+import { TouchEngine, TextInputError } from '../touch/touch-engine.js';
 import {
   ClipboardHelper,
   ClipboardHelperError,
@@ -590,9 +592,9 @@ for (const count of [0, 1, 201]) {
 for (const scenario of [
   { name: 'exact', payload: 'hello', actual: 'hello', status: 'EXACT_MATCH' },
   { name: 'whitespace', payload: ' hello ', actual: 'hello', status: 'NORMALIZED_MATCH' },
-  { name: 'substring', payload: 'hello', actual: 'prefix hello suffix', status: 'SUBSTRING_MATCH' },
+  { name: 'substring', payload: 'hello', actual: 'prefix hello suffix', status: 'REJECT' },
   { name: 'case', payload: 'hello', actual: 'HELLO', status: 'NORMALIZED_MATCH' },
-  { name: 'punctuation', payload: '123-456', actual: '123456', status: 'NORMALIZED_MATCH' },
+  { name: 'punctuation', payload: '123-456', actual: '123456', status: 'REJECT' },
   { name: 'masked', payload: 'secret', actual: '', status: 'MASKED_UNVERIFIABLE' },
   { name: 'read-failure', payload: 'hello', actual: '', status: 'UNVERIFIABLE' },
   { name: 'empty', payload: '', actual: '', status: 'EXACT_MATCH' },
@@ -613,7 +615,10 @@ for (const scenario of [
     } as unknown as AdbBridge;
     const invoke = () => new TouchEngine(bridge).inputText(scenario.payload, { packageName: 'com.example.input' });
     if (scenario.status === 'REJECT') {
-      await assert.rejects(invoke, /Input verification failed/);
+      await assert.rejects(
+        invoke,
+        (err: unknown) => err instanceof TextInputError && err.pasteVerification === 'MISMATCHED' && /Input verification failed/.test(err.message)
+      );
     } else {
       const result = await invoke();
       assert.match(result.details, new RegExp(`Input observation: ${scenario.status} —`));
@@ -2707,6 +2712,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
   const clipboardSourcePath = path.join(srcRoot, 'touch', 'clipboard-helper.ts');
   const adbBridgeUrl = pathToFileURL(path.join(srcRoot, 'device', 'adb-bridge.ts')).href;
   const dexDeployerUrl = pathToFileURL(path.join(srcRoot, 'touch', 'dex-deployer.ts')).href;
+  const cleanRoomDexUrl = pathToFileURL(path.join(srcRoot, 'touch', 'clean-room-clip-dex.ts')).href;
   const ALLOWLIST_DECL = 'const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([]);';
   type ClipboardModule = typeof import('../touch/clipboard-helper.js');
 
@@ -2715,11 +2721,13 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
     assert.equal(raw.split(ALLOWLIST_DECL).length - 1, 1, 'expected exactly one TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST declaration');
     assert.equal(raw.split("'../device/adb-bridge.js'").length - 1, 1, 'expected exactly one adb-bridge import');
     assert.equal(raw.split("'./dex-deployer.js'").length - 1, 1, 'expected exactly one dex-deployer import');
+    assert.equal(raw.split("'./clean-room-clip-dex.js'").length - 1, 1, 'expected exactly one clean-room-clip-dex import');
 
     const patched = raw
       .replace(ALLOWLIST_DECL, `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze(${JSON.stringify(trustedDigests)});`)
       .replace("'../device/adb-bridge.js'", JSON.stringify(adbBridgeUrl))
-      .replace("'./dex-deployer.js'", JSON.stringify(dexDeployerUrl));
+      .replace("'./dex-deployer.js'", JSON.stringify(dexDeployerUrl))
+      .replace("'./clean-room-clip-dex.js'", JSON.stringify(cleanRoomDexUrl));
 
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-clip-test-'));
     t.after(() => {
@@ -2930,6 +2938,10 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         return '';
       },
       executeShellWithStdinResult: async (_s: string, cmd: string, stdinData: Buffer | string) => {
+        if (cmd.includes(`CLASSPATH=${pathV1} app_process /data/local/tmp devgen.DevGenClip clear `)) {
+          seenShellCmds.push(cmd);
+          return { stdout: 'DEVGEN_CLIP_CLEAR_SKIPPED_CHANGED', stderr: '', exitCode: 0 };
+        }
         seenStdinCmds.push(cmd);
         lastStdin = typeof stdinData === 'string' ? stdinData : stdinData.toString('utf8');
         return { stdout: 'DEVGEN_CLIP_OK', stderr: '', exitCode: 0 };
@@ -3199,9 +3211,9 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
     } as unknown as AdbBridge;
     const origValidate = ClipboardHelper.validateCleanRoomArtifact;
     const origSetStdin = ClipboardHelper.setClipboardWithStdin;
-    const origClear = ClipboardHelper.clearClipboard;
+    const origClearDetail = ClipboardHelper.clearClipboardWithDetail;
     const passedArtifacts: Array<CleanRoomDexArtifact | undefined> = [];
-    let clearResult: 'CLEARED' | 'SKIPPED_CHANGED' | 'FAILED' = 'SKIPPED_CHANGED';
+    let clearResult: 'CLEARED' | 'SKIPPED_CHANGED' | 'UNSUPPORTED' | 'UNCONFIRMED' | 'FAILED' = 'SKIPPED_CHANGED';
     let pasteShouldFail = false;
 
     const engineBridge = {
@@ -3219,9 +3231,9 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
       passedArtifacts.push(art);
       return true;
     };
-    ClipboardHelper.clearClipboard = async (_b, _s, _n, art) => {
+    ClipboardHelper.clearClipboardWithDetail = async (_b, _s, _n, art) => {
       passedArtifacts.push(art);
-      return clearResult;
+      return { status: clearResult };
     };
     try {
       const mutableOpts = { base64: dexV1.base64, expectedSha256: dexV1.expectedSha256 };
@@ -3240,6 +3252,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
       assert.equal(passedArtifacts[1]?.expectedSha256, dexV1.expectedSha256);
       assert.notEqual(passedArtifacts[0], mutableOpts);
       assert.equal(resSkipped.success, true);
+      assert.equal(resSkipped.pasteVerification, 'FAST_PATH_NOT_VERIFIED');
       assert.equal(resSkipped.clipboardCleanup, 'SKIPPED_CHANGED');
       assert.equal(JSON.stringify(resSkipped).includes(SENTINEL), false);
 
@@ -3256,7 +3269,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
       assert.equal(resFailed.clipboardCleanup, 'FAILED');
       assert.match(resFailed.details, /Clipboard cleanup: FAILED/);
 
-      // Structured MCP response payload includes clipboardCleanup independently of success
+      // Structured MCP response payload includes clipboardCleanup and pasteVerification independently of success
       const mcpCtx = {
         bridge,
         resolveTargetPackage: () => undefined,
@@ -3273,10 +3286,11 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
         dismissKeyboard: false,
       });
       assert.equal(mcpRes?.structuredContent?.success, true);
+      assert.equal(mcpRes?.structuredContent?.pasteVerification, 'FAST_PATH_NOT_VERIFIED');
       assert.equal(mcpRes?.structuredContent?.clipboardCleanup, 'SKIPPED_CHANGED');
       assert.equal(JSON.stringify(mcpRes).includes(SENTINEL), false);
 
-      // Paste failure still triggers nonce-guarded cleanup and preserves original paste error
+      // Paste failure still triggers nonce-guarded cleanup and preserves TextInputError diagnostics
       pasteShouldFail = true;
       clearResult = 'CLEARED';
       await assert.rejects(
@@ -3289,7 +3303,9 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
           clipboardCleanupDelayMs: 0,
         }),
         (err: unknown) => {
-          assert.ok(err instanceof Error);
+          assert.ok(err instanceof TextInputError);
+          assert.equal(err.code, 'PASTE_FAILED');
+          assert.equal(err.clipboardCleanup, 'CLEARED');
           assert.match(err.message, /ADB command failed \[sensitive payload omitted\] \(code 1\)/);
           assert.match(err.message, /\[Clipboard cleanup: CLEARED\]/);
           assert.equal(err.message.includes(SENTINEL), false);
@@ -3299,7 +3315,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
     } finally {
       ClipboardHelper.validateCleanRoomArtifact = origValidate;
       ClipboardHelper.setClipboardWithStdin = origSetStdin;
-      ClipboardHelper.clearClipboard = origClear;
+      ClipboardHelper.clearClipboardWithDetail = origClearDetail;
     }
   }
 
@@ -3528,6 +3544,933 @@ test('Phase 5B: ADB shell_v2 capability gate, shell -T args, binary stdin/EOF, s
         err.message === 'ADB command failed [sensitive payload omitted]' &&
         !err.message.includes(sentinel)
     );
+  }
+});
+
+test('PR-B: verification-first cleanup order, 1x 250ms retry, strict normalization, UNCONFIRMED/UNSUPPORTED clear, and TextInputError MCP card', async (t) => {
+  const sentinel = 'PRB_SECRET_SENTINEL_7a1e';
+  const serial = 'prb-serial';
+  const fakeDex: CleanRoomDexArtifact = {
+    base64: Buffer.from('dex\n038\0prb-fake-dex', 'ascii').toString('base64'),
+    expectedSha256: crypto.createHash('sha256').update(Buffer.from('dex\n038\0prb-fake-dex', 'ascii')).digest('hex'),
+  };
+  const nonce = ClipboardHelper.generateNonce();
+  const remotePath = `/data/local/tmp/devgen-lite-clip-cleanroom-${fakeDex.expectedSha256}.dex`;
+
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const clipboardSourcePath = path.join(srcRoot, 'touch', 'clipboard-helper.ts');
+  const adbBridgeUrl = pathToFileURL(path.join(srcRoot, 'device', 'adb-bridge.ts')).href;
+  const dexDeployerUrl = pathToFileURL(path.join(srcRoot, 'touch', 'dex-deployer.ts')).href;
+  const cleanRoomDexUrl = pathToFileURL(path.join(srcRoot, 'touch', 'clean-room-clip-dex.ts')).href;
+  const allowlistDecl = 'const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([]);';
+  const patched = fs.readFileSync(clipboardSourcePath, 'utf8')
+    .replace(allowlistDecl, `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze(${JSON.stringify([fakeDex.expectedSha256])});`)
+    .replace("'../device/adb-bridge.js'", JSON.stringify(adbBridgeUrl))
+    .replace("'./dex-deployer.js'", JSON.stringify(dexDeployerUrl))
+    .replace("'./clean-room-clip-dex.js'", JSON.stringify(cleanRoomDexUrl));
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-prb-clip-test-'));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  const tempFile = path.join(tempDir, 'clipboard-helper.ts');
+  fs.writeFileSync(tempFile, patched, 'utf8');
+  const testMod = (await import(pathToFileURL(tempFile).href)) as typeof import('../touch/clipboard-helper.js');
+  t.after(() => testMod.ClipboardHelper.clearDeploymentCache());
+
+  // 1. Verification-first ordering + 1x 250ms empty-field retry + VERIFIED_EXACT
+  {
+    const events: string[] = [];
+    let dumpCount = 0;
+    const origValidate = ClipboardHelper.validateCleanRoomArtifact;
+    const origSet = ClipboardHelper.setClipboardWithStdin;
+    const origClearDetail = ClipboardHelper.clearClipboardWithDetail;
+    const bridge = {
+      resolveActiveSerial: async () => serial,
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === 'input keyevent 279') events.push('paste');
+        return '';
+      },
+      dumpUiHierarchy: async () => {
+        dumpCount++;
+        events.push(`verify_${dumpCount}`);
+        const text = dumpCount === 1 ? '' : 'বাংলা-ok';
+        return `<hierarchy><node package="com.example" class="android.widget.EditText" focused="true" text="${text}" bounds="[0,0][100,100]"/></hierarchy>`;
+      },
+    } as unknown as AdbBridge;
+    ClipboardHelper.validateCleanRoomArtifact = () => {};
+    ClipboardHelper.setClipboardWithStdin = async () => { events.push('set'); return true; };
+    ClipboardHelper.clearClipboardWithDetail = async () => { events.push('clear'); return { status: 'CLEARED' }; };
+    try {
+      const res = await new TouchEngine(bridge).inputText('বাংলা-ok', {
+        serial,
+        verifyDelivery: true,
+        dismissKeyboard: false,
+        useCleanRoomClipboard: true,
+        cleanRoomDex: fakeDex,
+      });
+      assert.deepEqual(events, ['set', 'paste', 'verify_1', 'verify_2', 'clear']);
+      assert.equal(res.pasteVerification, 'VERIFIED_EXACT');
+      assert.equal(res.clipboardCleanup, 'CLEARED');
+      assert.deepEqual(res.clipboardCleanupDetail, { status: 'CLEARED' });
+
+      // 2. Strict full-field normalization: trimmed matches VERIFIED_NORMALIZED, substring throws MISMATCHED after cleanup
+      dumpCount = 0;
+      bridge.dumpUiHierarchy = async () =>
+        `<hierarchy><node package="com.example" class="android.widget.EditText" focused="true" text="  বাংলা-ok  " bounds="[0,0][100,100]"/></hierarchy>`;
+      const normRes = await new TouchEngine(bridge).inputText('বাংলা-ok', {
+        serial,
+        verifyDelivery: true,
+        dismissKeyboard: false,
+        useCleanRoomClipboard: true,
+        cleanRoomDex: fakeDex,
+      });
+      assert.equal(normRes.pasteVerification, 'VERIFIED_NORMALIZED');
+
+      // Substring-only must FAIL with MISMATCHED and preserve cleanup detail on TextInputError
+      events.length = 0;
+      bridge.dumpUiHierarchy = async () => {
+        events.push('verify_sub');
+        return `<hierarchy><node package="com.example" class="android.widget.EditText" focused="true" text="prefix বাংলা-ok suffix" bounds="[0,0][100,100]"/></hierarchy>`;
+      };
+      let capturedErr: unknown;
+      try {
+        await new TouchEngine(bridge).inputText('বাংলা-ok', {
+          serial,
+          verifyDelivery: true,
+          dismissKeyboard: false,
+          useCleanRoomClipboard: true,
+          cleanRoomDex: fakeDex,
+        });
+      } catch (err) {
+        capturedErr = err;
+      }
+      assert.ok(capturedErr instanceof TextInputError);
+      assert.equal(capturedErr.code, 'INPUT_VERIFICATION_FAILED');
+      assert.equal(capturedErr.pasteVerification, 'MISMATCHED');
+      assert.equal(capturedErr.clipboardCleanup, 'CLEARED');
+      assert.deepEqual(events, ['set', 'paste', 'verify_sub', 'clear']);
+
+      // MCP handler returns structured error card with preserved diagnostics
+      const mcpCtx = {
+        bridge,
+        resolveTargetPackage: () => undefined,
+        invalidateSettledFreshness: () => {},
+        readInteractionSource: async () => undefined,
+        touchEngine: { inputText: async () => { throw capturedErr; } },
+      } as unknown as ServerContext;
+      const errCard = await handleTouchTool(mcpCtx, 'devgen_lite_input_text', {
+        text: `বাংলা-${sentinel}`,
+        verifyDelivery: true,
+        settle: false,
+        dismissKeyboard: false,
+      });
+      assert.equal(errCard?.isError, true);
+      assert.equal(errCard?.structuredContent?.success, false);
+      assert.equal(errCard?.structuredContent?.pasteVerification, 'MISMATCHED');
+      assert.equal(errCard?.structuredContent?.clipboardCleanup, 'CLEARED');
+      assert.equal(JSON.stringify(errCard).includes(sentinel), false);
+    } finally {
+      ClipboardHelper.validateCleanRoomArtifact = origValidate;
+      ClipboardHelper.setClipboardWithStdin = origSet;
+      ClipboardHelper.clearClipboardWithDetail = origClearDetail;
+    }
+  }
+
+  // 3. clearClipboardWithDetail: UNSUPPORTED (no shell_v2), UNCONFIRMED (timeout / null exit), FAILED (structured error)
+  {
+    const makeClearBridge = (
+      behavior: (cmd: string) => Promise<{ stdout: string; stderr: string; exitCode: number | null }>
+    ) => ({
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === `sha256sum ${remotePath} 2>/dev/null`) return `${fakeDex.expectedSha256}  ${remotePath}`;
+        if (cmd === 'command -v sha256sum 2>/dev/null') return '/system/bin/sha256sum';
+        return '';
+      },
+      executeShellWithStdinResult: async (_s: string, cmd: string) => behavior(cmd),
+    }) as unknown as AdbBridge;
+
+    const noV2 = makeClearBridge(async () => { throw new Error(SHELL_V2_UNAVAILABLE_MESSAGE); });
+    assert.deepEqual(
+      await testMod.ClipboardHelper.clearClipboardWithDetail(noV2, 'prb-c-nov2', nonce, fakeDex),
+      { status: 'UNSUPPORTED', reason: 'SHELL_V2_UNAVAILABLE' }
+    );
+
+    const timedOut = makeClearBridge(async () => { throw new Error('ADB command timed out after 15000ms [sensitive payload omitted]'); });
+    assert.deepEqual(
+      await testMod.ClipboardHelper.clearClipboardWithDetail(timedOut, 'prb-c-to', nonce, fakeDex),
+      { status: 'UNCONFIRMED', reason: 'TIMEOUT' }
+    );
+
+    const invokeErr = makeClearBridge(async () => ({ stdout: 'DEVGEN_CLIP_ERR:INVOKE_FAILED:SecurityException\n', stderr: '', exitCode: 5 }));
+    assert.deepEqual(
+      await testMod.ClipboardHelper.clearClipboardWithDetail(invokeErr, 'prb-c-inv', nonce, fakeDex),
+      { status: 'FAILED', reason: 'INVOKE_FAILED', exceptionClass: 'SecurityException' }
+    );
+
+    const nullExit = makeClearBridge(async () => ({ stdout: '', stderr: '', exitCode: null }));
+    assert.deepEqual(
+      await testMod.ClipboardHelper.clearClipboardWithDetail(nullExit, 'prb-c-null', nonce, fakeDex),
+      { status: 'UNCONFIRMED', reason: 'AMBIGUOUS_WRITE' }
+    );
+
+    // 4. recoverAfterAmbiguousSet: never reports confirmed CLEARED when remote SET state is ambiguous
+    const psHeader = 'UID        PID  PPID C STIME TTY          TIME CMD';
+    const psActive = makeClearBridge(async (cmd) =>
+      cmd === 'ps -ef'
+        ? { stdout: `${psHeader}\nshell      123     1 0 12:00 ?        00:00:00 app_process /data/local/tmp devgen.DevGenClip set ${nonce}`, stderr: '', exitCode: 0 }
+        : { stdout: 'DEVGEN_CLIP_CLEAR_OK', stderr: '', exitCode: 0 }
+    );
+    assert.deepEqual(
+      await testMod.ClipboardHelper.recoverAfterAmbiguousSet(psActive, 'prb-r-active', nonce, fakeDex),
+      { status: 'UNCONFIRMED', reason: 'REMOTE_SET_MAY_BE_ACTIVE' }
+    );
+
+    const psClearOk = makeClearBridge(async (cmd) =>
+      cmd === 'ps -ef'
+        ? { stdout: `${psHeader}\nshell       99     1 0 12:00 ?        00:00:00 /system/bin/sh`, stderr: '', exitCode: 0 }
+        : { stdout: 'DEVGEN_CLIP_CLEAR_OK', stderr: '', exitCode: 0 }
+    );
+    assert.deepEqual(
+      await testMod.ClipboardHelper.recoverAfterAmbiguousSet(psClearOk, 'prb-r-ok', nonce, fakeDex),
+      { status: 'UNCONFIRMED', reason: 'BEST_EFFORT_CLEAR_OK_REMOTE_SET_AMBIGUOUS' }
+    );
+
+    const psSkipped = makeClearBridge(async (cmd) =>
+      cmd === 'ps -ef'
+        ? { stdout: `${psHeader}\nshell       99     1 0 12:00 ?        00:00:00 /system/bin/sh`, stderr: '', exitCode: 0 }
+        : { stdout: 'DEVGEN_CLIP_CLEAR_SKIPPED_CHANGED', stderr: '', exitCode: 0 }
+    );
+    assert.deepEqual(
+      await testMod.ClipboardHelper.recoverAfterAmbiguousSet(psSkipped, 'prb-r-skip', nonce, fakeDex),
+      { status: 'UNCONFIRMED', reason: 'EMPTY_OR_REPLACED_AFTER_AMBIGUOUS_SET' }
+    );
+
+    const psBadFormat = makeClearBridge(async () => ({ stdout: 'unrecognized output', stderr: '', exitCode: 0 }));
+    assert.deepEqual(
+      await testMod.ClipboardHelper.recoverAfterAmbiguousSet(psBadFormat, 'prb-r-bad', nonce, fakeDex),
+      { status: 'UNCONFIRMED', reason: 'AMBIGUOUS_WRITE' }
+    );
+  }
+});
+
+test('PR-B deadline: 1500ms total verification wall-clock cap, retry gating, late-read rejection, and cleanup', async (t) => {
+  const serial = 'prb-deadline-serial';
+  const payload = 'বাংলা-deadline-test';
+  const fakeDex: CleanRoomDexArtifact = {
+    base64: Buffer.from('dex\n038\0prb-deadline-dex', 'ascii').toString('base64'),
+    expectedSha256: crypto.createHash('sha256').update(Buffer.from('dex\n038\0prb-deadline-dex', 'ascii')).digest('hex'),
+  };
+  const emptyXml = '<hierarchy><node package="com.example" class="android.widget.EditText" focused="true" text="" bounds="[0,0][100,100]"/></hierarchy>';
+  const matchXml = `<hierarchy><node package="com.example" class="android.widget.EditText" focused="true" text="${payload}" bounds="[0,0][100,100]"/></hierarchy>`;
+
+  const origValidate = ClipboardHelper.validateCleanRoomArtifact;
+  const origSet = ClipboardHelper.setClipboardWithStdin;
+  const origClearDetail = ClipboardHelper.clearClipboardWithDetail;
+  const realDateNow = Date.now;
+
+  t.after(() => {
+    Date.now = realDateNow;
+    ClipboardHelper.validateCleanRoomArtifact = origValidate;
+    ClipboardHelper.setClipboardWithStdin = origSet;
+    ClipboardHelper.clearClipboardWithDetail = origClearDetail;
+  });
+
+  const makeHarness = (events: string[], dumpImpl: () => Promise<string>) => {
+    ClipboardHelper.validateCleanRoomArtifact = () => {};
+    ClipboardHelper.setClipboardWithStdin = async () => { events.push('set'); return true; };
+    ClipboardHelper.clearClipboardWithDetail = async () => { events.push('clear'); return { status: 'CLEARED' }; };
+    return {
+      resolveActiveSerial: async () => serial,
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === 'input keyevent 279') events.push('paste');
+        return '';
+      },
+      dumpUiHierarchy: dumpImpl,
+    } as unknown as AdbBridge;
+  };
+
+  // 1. First hierarchy read consumes most of the deadline (1300ms elapsed; 200ms <= 250ms left)
+  //    and exact boundary (1250ms elapsed; 250ms left = 0ms for second read).
+  for (const elapsed of [1300, 1250]) {
+    const events: string[] = [];
+    let dumpCount = 0;
+    let clockOffset = 0;
+    const base = realDateNow();
+    Date.now = () => base + clockOffset;
+    const bridge = makeHarness(events, async () => {
+      dumpCount++;
+      events.push(`verify_${dumpCount}`);
+      clockOffset += elapsed;
+      return emptyXml;
+    });
+    const res = await new TouchEngine(bridge).inputText(payload, {
+      serial,
+      verifyDelivery: true,
+      dismissKeyboard: false,
+      useCleanRoomClipboard: true,
+      cleanRoomDex: fakeDex,
+    });
+    Date.now = realDateNow;
+    assert.equal(dumpCount, 1, `no retry should start when ${1500 - elapsed}ms remains`);
+    assert.equal(res.pasteVerification, 'UNVERIFIABLE');
+    assert.equal(res.clipboardCleanup, 'CLEARED');
+    assert.deepEqual(events, ['set', 'paste', 'verify_1', 'clear']);
+    assert.match(res.details, /insufficient verification budget/i);
+    assert.equal(res.details.includes(payload), false);
+  }
+
+  // 2a. First hierarchy read exceeds the deadline and returns matching XML -> must NOT report VERIFIED_EXACT.
+  {
+    const events: string[] = [];
+    let dumpCount = 0;
+    let clockOffset = 0;
+    const base = realDateNow();
+    Date.now = () => base + clockOffset;
+    const bridge = makeHarness(events, async () => {
+      dumpCount++;
+      events.push(`verify_${dumpCount}`);
+      clockOffset += 1600;
+      return matchXml;
+    });
+    const res = await new TouchEngine(bridge).inputText(payload, {
+      serial,
+      verifyDelivery: true,
+      dismissKeyboard: false,
+      useCleanRoomClipboard: true,
+      cleanRoomDex: fakeDex,
+    });
+    Date.now = realDateNow;
+    assert.equal(dumpCount, 1);
+    assert.equal(res.pasteVerification, 'UNVERIFIABLE');
+    assert.equal(res.verificationSnapshot, undefined);
+    assert.equal(res.clipboardCleanup, 'CLEARED');
+    assert.deepEqual(events, ['set', 'paste', 'verify_1', 'clear']);
+    assert.match(res.details, /verification deadline exceeded/i);
+    assert.equal(res.details.includes(payload), false);
+  }
+
+  // 2b. Real wall-clock timeout: hanging first hierarchy read is bounded by the 1500ms deadline.
+  {
+    const events: string[] = [];
+    let dumpCount = 0;
+    let resolveDeferred: ((xml: string) => void) | undefined;
+    let settledBeforeReturn = false;
+    const bridge = makeHarness(events, () => {
+      dumpCount++;
+      events.push(`verify_${dumpCount}`);
+      return new Promise<string>((resolve) => {
+        resolveDeferred = (xml) => {
+          settledBeforeReturn = true;
+          resolve(xml);
+        };
+      });
+    });
+    t.after(() => resolveDeferred?.(matchXml));
+    const started = realDateNow();
+    const res = await new TouchEngine(bridge).inputText(payload, {
+      serial,
+      verifyDelivery: true,
+      dismissKeyboard: false,
+      useCleanRoomClipboard: true,
+      cleanRoomDex: fakeDex,
+    });
+    const wallElapsed = realDateNow() - started;
+    assert.equal(settledBeforeReturn, false, 'inputText must not wait for hanging hierarchy read');
+    assert.ok(wallElapsed >= 1400, `expected deadline wait near 1500ms, got ${wallElapsed}ms`);
+    assert.equal(dumpCount, 1);
+    assert.equal(res.pasteVerification, 'UNVERIFIABLE');
+    assert.equal(res.verificationSnapshot, undefined);
+    assert.equal(res.clipboardCleanup, 'CLEARED');
+    assert.deepEqual(events, ['set', 'paste', 'verify_1', 'clear']);
+    resolveDeferred?.(matchXml);
+  }
+
+  // 3a. Retry delay and second read remain within total 1500ms budget -> VERIFIED_EXACT + cleanup.
+  {
+    const events: string[] = [];
+    let dumpCount = 0;
+    const started = realDateNow();
+    const bridge = makeHarness(events, async () => {
+      dumpCount++;
+      events.push(`verify_${dumpCount}`);
+      return dumpCount === 1 ? emptyXml : matchXml;
+    });
+    const res = await new TouchEngine(bridge).inputText(payload, {
+      serial,
+      verifyDelivery: true,
+      dismissKeyboard: false,
+      useCleanRoomClipboard: true,
+      cleanRoomDex: fakeDex,
+    });
+    const wallElapsed = realDateNow() - started;
+    assert.ok(wallElapsed < 1500, `retry + second read exceeded 1500ms budget (${wallElapsed}ms)`);
+    assert.equal(dumpCount, 2);
+    assert.equal(res.pasteVerification, 'VERIFIED_EXACT');
+    assert.equal(res.clipboardCleanup, 'CLEARED');
+    assert.deepEqual(events, ['set', 'paste', 'verify_1', 'verify_2', 'clear']);
+  }
+
+  // 3b. Retry starts within budget, second read exceeds remaining budget -> bounded UNVERIFIABLE + cleanup.
+  {
+    const events: string[] = [];
+    let dumpCount = 0;
+    let clockOffset = 0;
+    const realStart = realDateNow();
+    let resolveSecond: ((xml: string) => void) | undefined;
+    Date.now = () => realDateNow() + clockOffset;
+    const bridge = makeHarness(events, () => {
+      dumpCount++;
+      events.push(`verify_${dumpCount}`);
+      if (dumpCount === 1) {
+        clockOffset += 1150;
+        return Promise.resolve(emptyXml);
+      }
+      return new Promise<string>((resolve) => {
+        resolveSecond = resolve;
+      });
+    });
+    t.after(() => resolveSecond?.(matchXml));
+    const res = await new TouchEngine(bridge).inputText(payload, {
+      serial,
+      verifyDelivery: true,
+      dismissKeyboard: false,
+      useCleanRoomClipboard: true,
+      cleanRoomDex: fakeDex,
+    });
+    const wallElapsed = realDateNow() - realStart;
+    Date.now = realDateNow;
+    assert.equal(dumpCount, 2);
+    assert.ok(wallElapsed < 1000, `second read must use remaining budget only, got ${wallElapsed}ms`);
+    assert.equal(res.pasteVerification, 'UNVERIFIABLE');
+    assert.equal(res.clipboardCleanup, 'CLEARED');
+    assert.deepEqual(events, ['set', 'paste', 'verify_1', 'verify_2', 'clear']);
+    assert.match(res.details, /verification deadline exceeded/i);
+    resolveSecond?.(matchXml);
+  }
+
+  // 4. Timer overshoot crosses deadline during retry sleep -> second read NEVER starts.
+  {
+    const events: string[] = [];
+    let dumpCount = 0;
+    let clockOffset = 0;
+    let verifyReadsSeen = 0;
+    Date.now = () => {
+      const now = realDateNow() + clockOffset;
+      return now;
+    };
+    const bridge = makeHarness(events, async () => {
+      dumpCount++;
+      verifyReadsSeen++;
+      events.push(`verify_${dumpCount}`);
+      // First read leaves ~300ms (allows entering 250ms retry), then clock advances past deadline before loop checks again.
+      clockOffset += 1200;
+      setTimeout(() => {
+        clockOffset += 200;
+      }, 50);
+      return emptyXml;
+    });
+    const res = await new TouchEngine(bridge).inputText(payload, {
+      serial,
+      verifyDelivery: true,
+      dismissKeyboard: false,
+      useCleanRoomClipboard: true,
+      cleanRoomDex: fakeDex,
+    });
+    Date.now = realDateNow;
+    assert.equal(verifyReadsSeen, 1, 'second read must not start after deadline overshoot');
+    assert.equal(dumpCount, 1);
+    assert.equal(res.pasteVerification, 'UNVERIFIABLE');
+    assert.equal(res.clipboardCleanup, 'CLEARED');
+    assert.deepEqual(events, ['set', 'paste', 'verify_1', 'clear']);
+    assert.match(res.details, /verification deadline exceeded/i);
+  }
+});
+
+test('PR-B cancellation: AbortSignal cancels underlying ADB process, blocks fallback dumps, cleans temp files, and rejects late results', async (t) => {
+  const origDump = InspectHelper.dumpHierarchy;
+  const origValidate = ClipboardHelper.validateCleanRoomArtifact;
+  const origSet = ClipboardHelper.setClipboardWithStdin;
+  const origClearDetail = ClipboardHelper.clearClipboardWithDetail;
+  const realDateNow = Date.now;
+
+  t.after(() => {
+    Date.now = realDateNow;
+    InspectHelper.dumpHierarchy = origDump;
+    InspectHelper.clearDeploymentCache();
+    ClipboardHelper.validateCleanRoomArtifact = origValidate;
+    ClipboardHelper.setClipboardWithStdin = origSet;
+    ClipboardHelper.clearClipboardWithDetail = origClearDetail;
+  });
+
+  // 1. Real subprocess cancellation via AdbBridge.exec()
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devgen-prb-abort-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const startedFile = path.join(dir, 'started');
+    const finishedFile = path.join(dir, 'finished');
+    const scriptFile = path.join(dir, 'hang.mjs');
+    fs.writeFileSync(
+      scriptFile,
+      `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(startedFile)}, String(process.pid)); setTimeout(() => { fs.writeFileSync(${JSON.stringify(finishedFile)}, 'done'); console.log('<hierarchy/>'); }, 10000);`,
+      'utf8'
+    );
+    const bridge = new AdbBridge({ adbPath: process.execPath, defaultTimeoutMs: 15000 });
+    const controller = new AbortController();
+    const waitStarted = Date.now();
+    const execPromise = bridge.exec([scriptFile], 15000, false, controller.signal);
+    const startedTimer = setInterval(() => {
+      if (fs.existsSync(startedFile)) {
+        clearInterval(startedTimer);
+        controller.abort(createAbortError('cancelled by test'));
+      }
+    }, 15);
+    t.after(() => clearInterval(startedTimer));
+
+    let captured: unknown;
+    try {
+      await execPromise;
+    } catch (err) {
+      captured = err;
+    } finally {
+      clearInterval(startedTimer);
+    }
+    const elapsed = Date.now() - waitStarted;
+    assert.ok(isAbortError(captured), `expected AbortError, got ${String(captured)}`);
+    assert.ok(fs.existsSync(startedFile), 'subprocess should have started before abort');
+    assert.ok(elapsed < 2000, `abort should terminate subprocess promptly, took ${elapsed}ms`);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(fs.existsSync(finishedFile), false, 'aborted subprocess must not run to completion');
+    const pid = Number(fs.readFileSync(startedFile, 'utf8').trim());
+    if (Number.isInteger(pid) && pid > 0) {
+      let alive = true;
+      try {
+        process.kill(pid, 0);
+      } catch {
+        alive = false;
+      }
+      assert.equal(alive, false, `aborted child PID ${pid} must not still be alive`);
+    }
+  }
+
+  // 2. Stage 0 fast-path abort prevents InspectHelper retries, prevents uiautomator fallback, and emits zero rm -f
+  {
+    const serial = 'prb-cancel-s0';
+    InspectHelper.clearDeploymentCache(serial);
+    const b = new AdbBridge();
+    const commands: string[] = [];
+    const controller = new AbortController();
+    let inspectAttempts = 0;
+    const inspectSha = 'a79147b2a7a71a95951d09f1950af429fdb7ee4041d2b31b89bded80a2886453';
+    b.executeShell = async (_s, cmd, _timeoutMs, _sensitive, signal) => {
+      commands.push(cmd);
+      if (cmd.startsWith('sha256sum /data/local/tmp/devgen-lite-inspect.dex')) {
+        return `${inspectSha}  /data/local/tmp/devgen-lite-inspect.dex`;
+      }
+      if (cmd.includes('devgen.DevGenInspect')) {
+        inspectAttempts++;
+        return new Promise<string>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(createAbortError('inspect aborted')), { once: true });
+          setTimeout(() => controller.abort(createAbortError('deadline hit')), 25);
+        });
+      }
+      return '';
+    };
+    let snapshotCalled = false;
+    await assert.rejects(
+      b.dumpUiHierarchy(serial, {
+        forceFresh: true,
+        signal: controller.signal,
+        deadlineAt: Date.now() + 1500,
+        onSnapshot: () => { snapshotCalled = true; },
+      }),
+      (err: unknown) => isAbortError(err)
+    );
+    assert.equal(inspectAttempts, 1, 'aborted InspectHelper must not retry');
+    assert.equal(commands.some((c) => c.includes('uiautomator dump')), false, 'must not fall back to uiautomator after abort');
+    assert.equal(commands.some((c) => c.startsWith('rm -f ')), false, 'must not emit rm -f when fallback never started');
+    assert.equal(snapshotCalled, false);
+  }
+
+  // 3. Stage 1 fallback abort stops Stage 2 fallback and still cleans up temp dump file with no expired signal
+  {
+    const serial = 'prb-cancel-s1';
+    InspectHelper.dumpHierarchy = async () => undefined;
+    const b = new AdbBridge();
+    const commands: Array<{ cmd: string; hasSignal: boolean; timeoutMs?: number }> = [];
+    const controller = new AbortController();
+    let stage1Aborted = false;
+    let snapshotCalled = false;
+    b.executeShell = async (_s, cmd, timeoutMs, _sensitive, signal) => {
+      commands.push({ cmd, hasSignal: Boolean(signal), timeoutMs });
+      if (cmd.includes('uiautomator dump --compressed')) {
+        return new Promise<string>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            stage1Aborted = true;
+            reject(createAbortError('stage1 aborted'));
+          }, { once: true });
+          setTimeout(() => controller.abort(createAbortError('stage1 deadline')), 25);
+        });
+      }
+      return '';
+    };
+    await assert.rejects(
+      b.dumpUiHierarchy(serial, {
+        forceFresh: true,
+        signal: controller.signal,
+        deadlineAt: Date.now() + 1500,
+        onSnapshot: () => { snapshotCalled = true; },
+      }),
+      (err: unknown) => isAbortError(err)
+    );
+    assert.equal(stage1Aborted, true, 'Stage 1 underlying operation must receive abort');
+    assert.equal(
+      commands.some((c) => c.cmd.includes('uiautomator dump ') && !c.cmd.includes('--compressed')),
+      false,
+      'Stage 2 fallback dump must not start after abort'
+    );
+    const cleanup = commands.find((c) => c.cmd === `rm -f /data/local/tmp/devgen_dump_${serial}.xml`);
+    assert.ok(cleanup, 'temp dump file cleanup must run even after abort');
+    assert.equal(cleanup.hasSignal, false, 'cleanup rm -f must not receive the expired AbortSignal');
+    assert.equal(cleanup.timeoutMs, 2000, 'cleanup rm -f must be bounded');
+    assert.equal(snapshotCalled, false);
+  }
+
+  // 4. End-to-end TouchEngine.inputText() cancels underlying AdbBridge operation, blocks Stage 2, cleans temp file & clipboard
+  {
+    const serial = 'prb-cancel-e2e';
+    const payload = 'বাংলা-cancel-test';
+    const fakeDex: CleanRoomDexArtifact = {
+      base64: Buffer.from('dex\n038\0prb-cancel-dex', 'ascii').toString('base64'),
+      expectedSha256: crypto.createHash('sha256').update(Buffer.from('dex\n038\0prb-cancel-dex', 'ascii')).digest('hex'),
+    };
+    const matchXml = `<hierarchy><node package="com.example" class="android.widget.EditText" focused="true" text="${payload}" bounds="[0,0][100,100]"/></hierarchy>`;
+    const events: string[] = [];
+    const commands: Array<{ cmd: string; hasSignal: boolean }> = [];
+    let stage1SignalAborted = false;
+    let resolveLateStage1: ((xml: string) => void) | undefined;
+    InspectHelper.dumpHierarchy = async () => undefined;
+    ClipboardHelper.validateCleanRoomArtifact = () => {};
+    ClipboardHelper.setClipboardWithStdin = async () => { events.push('set'); return true; };
+    ClipboardHelper.clearClipboardWithDetail = async () => { events.push('clear'); return { status: 'CLEARED' }; };
+
+    const b = new AdbBridge();
+    b.resolveActiveSerial = async () => serial;
+    b.invalidateHierarchyCache = () => {};
+    b.executeShell = async (_s, cmd, _timeoutMs, _sensitive, signal) => {
+      if (cmd === 'input keyevent 279') {
+        events.push('paste');
+        return '';
+      }
+      commands.push({ cmd, hasSignal: Boolean(signal) });
+      if (cmd.includes('uiautomator dump --compressed')) {
+        events.push('stage1_start');
+        return new Promise<string>((resolve) => {
+          resolveLateStage1 = resolve;
+          signal?.addEventListener('abort', () => {
+            stage1SignalAborted = true;
+            events.push('stage1_aborted');
+            // Even if late XML resolves after abort, neither cache nor TouchEngine may treat it as verified.
+            resolve(matchXml);
+          }, { once: true });
+        });
+      }
+      if (cmd === `rm -f /data/local/tmp/devgen_dump_${serial}.xml`) {
+        events.push('temp_rm');
+      }
+      return '';
+    };
+
+    const res = await new TouchEngine(b).inputText(payload, {
+      serial,
+      verifyDelivery: true,
+      dismissKeyboard: false,
+      useCleanRoomClipboard: true,
+      cleanRoomDex: fakeDex,
+    });
+    resolveLateStage1?.(matchXml);
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(stage1SignalAborted, true, 'TouchEngine deadline must abort the underlying AdbBridge operation');
+    assert.equal(res.pasteVerification, 'UNVERIFIABLE');
+    assert.equal(res.verificationSnapshot, undefined);
+    assert.equal(res.clipboardCleanup, 'CLEARED');
+    assert.equal(
+      commands.some((c) => c.cmd.includes('uiautomator dump ') && !c.cmd.includes('--compressed')),
+      false,
+      'Stage 2 fallback must not start after cancellation'
+    );
+    assert.ok(events.includes('temp_rm'), 'temp dump XML cleanup must run');
+    assert.equal(events[events.length - 1], 'clear', 'authorized clipboard cleanup must still run');
+    assert.equal(commands.find((c) => c.cmd.startsWith('rm -f '))?.hasSignal, false);
+
+    // Verify late Stage 1 XML did not poison AdbBridge's hierarchy cache
+    InspectHelper.dumpHierarchy = async () => undefined;
+    b.executeShell = async () => '<hierarchy><node text="fresh"/></hierarchy>';
+    const freshXml = await b.dumpUiHierarchy(serial, { forceFresh: false });
+    assert.match(freshXml, /fresh/, 'late aborted result must not populate hierarchy cache');
+  }
+
+  // 5. Late Stage 0 result arriving after deadlineAt cannot update cache or onSnapshot
+  {
+    const serial = 'prb-cancel-late';
+    const b = new AdbBridge();
+    let clockOffset = 0;
+    const base = realDateNow();
+    Date.now = () => base + clockOffset;
+    InspectHelper.dumpHierarchy = async () => {
+      clockOffset += 1600;
+      return '<hierarchy><node text="late-stale"/></hierarchy>';
+    };
+    let snapshotCalled = false;
+    await assert.rejects(
+      b.dumpUiHierarchy(serial, {
+        forceFresh: true,
+        deadlineAt: base + 1500,
+        onSnapshot: () => { snapshotCalled = true; },
+      }),
+      (err: unknown) => isAbortError(err)
+    );
+    Date.now = realDateNow;
+    assert.equal(snapshotCalled, false, 'late hierarchy result must not trigger onSnapshot');
+    InspectHelper.dumpHierarchy = async () => '<hierarchy><node text="clean-next"/></hierarchy>';
+    const nextXml = await b.dumpUiHierarchy(serial, { forceFresh: false });
+    assert.match(nextXml, /clean-next/, 'late hierarchy result must not poison cache');
+  }
+});
+
+test('PR-B Stage 0 DEX deployer cancellation: abort verification/deploy, lock safety, no false cache, and no fallback', async (t) => {
+  const rawPayload = Buffer.from('dex\n035\0stage0-cancel-test', 'ascii');
+  const payloadB64 = rawPayload.toString('base64');
+  const payloadSha = crypto.createHash('sha256').update(rawPayload).digest('hex');
+  const remotePath = '/data/local/tmp/devgen-stage0-cancel-test.dex';
+
+  t.after(() => {
+    InspectHelper.clearDeploymentCache();
+  });
+
+  // 1. Cancellation during remote DEX verification (sha256sum): aborts active subprocess, stops fallback/deploy, no cache
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payloadB64 });
+    const serial = 'dex-cancel-verify';
+    const commands: string[] = [];
+    const controller = new AbortController();
+    let shaAborted = false;
+    let resolveLateSha: ((out: string) => void) | undefined;
+    const bridge = {
+      executeShell: async (_s: string, cmd: string, _timeoutMs?: number, _sensitive?: boolean, signal?: AbortSignal) => {
+        commands.push(cmd);
+        if (cmd.startsWith(`sha256sum ${remotePath}`)) {
+          return new Promise<string>((resolve) => {
+            resolveLateSha = resolve;
+            signal?.addEventListener('abort', () => {
+              shaAborted = true;
+              // Even if late valid sha256sum output resolves after abort, cache must NOT be marked verified.
+              resolve(`${payloadSha}  ${remotePath}`);
+            }, { once: true });
+            setTimeout(() => controller.abort(createAbortError('verify aborted')), 25);
+          });
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+
+    await assert.rejects(
+      deployer.ensureDeployed(bridge, serial, { signal: controller.signal, deadlineAt: Date.now() + 1500 }),
+      (err: unknown) => isAbortError(err)
+    );
+    resolveLateSha?.(`${payloadSha}  ${remotePath}`);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(shaAborted, true, 'sha256sum subprocess must receive abort signal');
+    assert.deepEqual(commands, [`sha256sum ${remotePath} 2>/dev/null`], 'no follow-up command may start after abort');
+    assert.equal(deployer.getVerificationMode(serial), undefined, 'aborted verification must not populate cache');
+
+    // Subsequent call must actually re-verify (proves deployedSerials was not poisoned)
+    let secondShaCalls = 0;
+    const retryBridge = {
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd.startsWith(`sha256sum ${remotePath}`)) {
+          secondShaCalls++;
+          return `${payloadSha}  ${remotePath}`;
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+    await deployer.ensureDeployed(retryBridge, serial);
+    assert.equal(secondShaCalls, 1);
+    assert.equal(deployer.getVerificationMode(serial), 'sha256');
+  }
+
+  // 2. Cancellation during DEX deployment (base64 -d): aborts deploy, no post-check, no rm -f, no false cache
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payloadB64 });
+    const serial = 'dex-cancel-deploy';
+    const commands: string[] = [];
+    const controller = new AbortController();
+    let deployAborted = false;
+    const bridge = {
+      executeShell: async (_s: string, cmd: string, _timeoutMs?: number, _sensitive?: boolean, signal?: AbortSignal) => {
+        commands.push(cmd);
+        if (cmd.startsWith(`sha256sum ${remotePath}`)) return '';
+        if (cmd === 'command -v sha256sum 2>/dev/null') return '/system/bin/sha256sum';
+        if (cmd.includes('base64 -d')) {
+          return new Promise<string>((_resolve, reject) => {
+            signal?.addEventListener('abort', () => {
+              deployAborted = true;
+              reject(createAbortError('deploy aborted'));
+            }, { once: true });
+            setTimeout(() => controller.abort(createAbortError('deploy deadline')), 25);
+          });
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+
+    await assert.rejects(
+      deployer.ensureDeployed(bridge, serial, { signal: controller.signal, deadlineAt: Date.now() + 1500 }),
+      (err: unknown) => isAbortError(err)
+    );
+    assert.equal(deployAborted, true, 'active deploy command must receive abort signal');
+    assert.equal(commands.filter((c) => c.startsWith(`sha256sum ${remotePath}`)).length, 1, 'post-deploy verification must not start');
+    assert.equal(commands.some((c) => c === `rm -f ${remotePath}`), false, 'no extra cleanup command after abort');
+    assert.equal(deployer.getVerificationMode(serial), undefined, 'aborted deploy must not populate cache');
+  }
+
+  // 3a. Concurrent callers: aborting starter caller must NOT cancel an independent waiting caller
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payloadB64 });
+    const serial = 'dex-lock-safe-a';
+    const c1 = new AbortController();
+    let sharedSignalAborted = false;
+    let verifyCalls = 0;
+    let releaseVerify: (() => void) | undefined;
+    const bridge = {
+      executeShell: async (_s: string, cmd: string, _timeoutMs?: number, _sensitive?: boolean, signal?: AbortSignal) => {
+        if (cmd.startsWith(`sha256sum ${remotePath}`)) {
+          verifyCalls++;
+          signal?.addEventListener('abort', () => { sharedSignalAborted = true; }, { once: true });
+          await new Promise<void>((resolve) => { releaseVerify = resolve; });
+          return `${payloadSha}  ${remotePath}`;
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+
+    const p1 = deployer.ensureDeployed(bridge, serial, { signal: c1.signal, deadlineAt: Date.now() + 5000 });
+    const p2 = deployer.ensureDeployed(bridge, serial);
+    c1.abort(createAbortError('caller 1 cancelled'));
+
+    await assert.rejects(p1, (err: unknown) => isAbortError(err));
+    assert.equal(sharedSignalAborted, false, 'shared deployment must stay alive while caller 2 is waiting');
+    releaseVerify?.();
+    await p2;
+    assert.equal(verifyCalls, 1, 'concurrent callers must share a single deployment');
+    assert.equal(deployer.getVerificationMode(serial), 'sha256');
+  }
+
+  // 3b. Concurrent callers: expiring secondary caller must NOT cancel an independent starter caller
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payloadB64 });
+    const serial = 'dex-lock-safe-b';
+    let sharedSignalAborted = false;
+    let releaseVerify: (() => void) | undefined;
+    const bridge = {
+      executeShell: async (_s: string, cmd: string, _timeoutMs?: number, _sensitive?: boolean, signal?: AbortSignal) => {
+        if (cmd.startsWith(`sha256sum ${remotePath}`)) {
+          signal?.addEventListener('abort', () => { sharedSignalAborted = true; }, { once: true });
+          await new Promise<void>((resolve) => { releaseVerify = resolve; });
+          return `${payloadSha}  ${remotePath}`;
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+
+    const p1 = deployer.ensureDeployed(bridge, serial);
+    const p2 = deployer.ensureDeployed(bridge, serial, { deadlineAt: Date.now() + 30 });
+    await assert.rejects(p2, (err: unknown) => isAbortError(err));
+    assert.equal(sharedSignalAborted, false, 'expiring secondary caller must not abort starter caller');
+    releaseVerify?.();
+    await p1;
+    assert.equal(deployer.getVerificationMode(serial), 'sha256');
+  }
+
+  // 3c. New caller arriving while an aborted deployment is still unwinding succeeds without cache loss
+  {
+    const deployer = new DexDeployer({ remotePath, base64: payloadB64 });
+    const serial = 'dex-lock-unwind';
+    const c1 = new AbortController();
+    let callNum = 0;
+    let releaseAborted: (() => void) | undefined;
+    const bridge = {
+      executeShell: async (_s: string, cmd: string, _timeoutMs?: number, _sensitive?: boolean, signal?: AbortSignal) => {
+        if (cmd.startsWith(`sha256sum ${remotePath}`)) {
+          callNum++;
+          if (callNum === 1) {
+            return new Promise<string>((resolve) => {
+              releaseAborted = () => resolve('');
+              signal?.addEventListener('abort', () => {
+                // Delay unwinding until caller 3 finishes
+              }, { once: true });
+            });
+          }
+          return `${payloadSha}  ${remotePath}`;
+        }
+        return '';
+      },
+    } as unknown as AdbBridge;
+
+    const p1 = deployer.ensureDeployed(bridge, serial, { signal: c1.signal });
+    c1.abort(createAbortError('caller 1 aborted'));
+    await assert.rejects(p1, (err: unknown) => isAbortError(err));
+
+    // Caller 3 starts and finishes while call 1 is still unwinding
+    await deployer.ensureDeployed(bridge, serial);
+    assert.equal(deployer.getVerificationMode(serial), 'sha256');
+
+    // Now let call 1 unwind; it must NOT clear caller 3's verified cache
+    releaseAborted?.();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(deployer.getVerificationMode(serial), 'sha256', 'unwinding aborted deployment must not clear newer cache');
+  }
+
+  // 4. End-to-end Stage 0 AdbBridge.dumpUiHierarchy() -> InspectHelper -> DexDeployer cancellation (no fallback)
+  {
+    const serial = 'stage0-e2e-cancel';
+    InspectHelper.clearDeploymentCache(serial);
+    const b = new AdbBridge();
+    const commands: string[] = [];
+    const controller = new AbortController();
+    let shaAborted = false;
+    let snapshotCalled = false;
+    b.executeShell = async (_s, cmd, _timeoutMs, _sensitive, signal) => {
+      commands.push(cmd);
+      if (cmd.startsWith('sha256sum /data/local/tmp/devgen-lite-inspect.dex')) {
+        return new Promise<string>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            shaAborted = true;
+            reject(createAbortError('stage0 sha256sum aborted'));
+          }, { once: true });
+          setTimeout(() => controller.abort(createAbortError('stage0 deadline')), 25);
+        });
+      }
+      return '';
+    };
+
+    await assert.rejects(
+      b.dumpUiHierarchy(serial, {
+        forceFresh: true,
+        signal: controller.signal,
+        deadlineAt: Date.now() + 1500,
+        onSnapshot: () => { snapshotCalled = true; },
+      }),
+      (err: unknown) => isAbortError(err)
+    );
+    assert.equal(shaAborted, true, 'DexDeployer sha256sum inside Stage 0 must receive abort signal');
+    assert.deepEqual(
+      commands,
+      ['sha256sum /data/local/tmp/devgen-lite-inspect.dex 2>/dev/null'],
+      'no deploy, DevGenInspect, uiautomator, or rm -f command may start after Stage 0 deployment abort'
+    );
+    assert.equal(snapshotCalled, false);
   }
 });
 

@@ -326,6 +326,17 @@ test('verifyProductionTargetConsistency rejects drift between manifest activeTar
       () => verifyProductionTargetConsistency(tempRoot, makeManifest('legacyEmbedded')),
       /does not use legacyDeployer/
     );
+
+    // ACTIVE_CLIP_TARGET drifting from manifest activeTarget fails
+    fs.writeFileSync(
+      wrapperFile,
+      `const ACTIVE_CLIP_TARGET: 'legacyEmbedded' | 'cleanRoom' = 'cleanRoom';\nconst TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([]);\nclass ClipboardHelper { static async setClipboard() { await ensureDeployerSafe(legacyDeployer, b, s); } }\n`,
+      'utf8'
+    );
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, makeManifest('legacyEmbedded')),
+      /ACTIVE_CLIP_TARGET is "cleanRoom" but manifest activeTarget is "legacyEmbedded"/
+    );
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }

@@ -19,10 +19,43 @@ import { UiNodeFinder } from '../touch/ui-node-finder.js';
 
 const execFileAsync = promisify(execFile);
 
-/**
- * Time budget for a settled screen read. Calibrated for fast UI settling.
- */
+/** Time budget for a settled screen read. Calibrated for fast UI settling. */
 const SCREEN_SETTLE_BUDGET_MS = 1200;
+
+/** Creates a standard AbortError so callers can distinguish cancellation from transport errors. */
+export function createAbortError(message = 'Operation aborted'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  (err as NodeJS.ErrnoException).code = 'ABORT_ERR';
+  return err;
+}
+
+/** Returns true when an error represents explicit AbortSignal cancellation. */
+export function isAbortError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return err.name === 'AbortError' || (err as NodeJS.ErrnoException).code === 'ABORT_ERR';
+}
+
+/** Sleeps for `ms` unless aborted via `signal`, clearing the timer immediately on cancellation. */
+export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError('Sleep aborted'));
+  }
+  if (ms <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError('Sleep aborted'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 
 /**
@@ -385,17 +418,24 @@ export class AdbBridge {
   /**
    * Execute an arbitrary ADB command with timeout, banner stripping, and process termination protection
    */
-  async exec(args: string[], timeoutMs?: number, sensitive = false): Promise<string> {
+  async exec(args: string[], timeoutMs?: number, sensitive = false, signal?: AbortSignal): Promise<string> {
+    if (signal?.aborted) {
+      throw createAbortError(`ADB command aborted [${sensitive ? 'sensitive payload omitted' : args.join(' ')}]`);
+    }
     const timeout = timeoutMs || this.defaultTimeoutMs;
     try {
       const { stdout } = await execFileAsync(this.adbPath, args, {
         windowsHide: true,
         maxBuffer: 10 * 1024 * 1024, // 10MB buffer
         timeout,
+        ...(signal ? { signal } : {}),
       });
       return stripDaemonBanner(stdout);
     } catch (error: unknown) {
-      const err = error as { killed?: boolean; signal?: string; stderr?: string; stdout?: string; message?: string; code?: string | number };
+      const err = error as { name?: string; killed?: boolean; signal?: string; stderr?: string; stdout?: string; message?: string; code?: string | number };
+      if (signal?.aborted || err.name === 'AbortError' || err.code === 'ABORT_ERR') {
+        throw createAbortError(`ADB command aborted [${sensitive ? 'sensitive payload omitted' : args.join(' ')}]`);
+      }
       if (err.killed || err.signal === 'SIGTERM') {
         throw new Error(`ADB command timed out after ${timeout}ms [${sensitive ? 'sensitive payload omitted' : args.join(' ')}]`);
       }
@@ -419,9 +459,15 @@ export class AdbBridge {
   /**
    * Execute a shell command on a specific target device
    */
-  async executeShell(serial: string, command: string, timeoutMs?: number, sensitive = false): Promise<string> {
+  async executeShell(
+    serial: string,
+    command: string,
+    timeoutMs?: number,
+    sensitive = false,
+    signal?: AbortSignal
+  ): Promise<string> {
     if (!serial) throw new Error('Target device serial is required to execute ADB shell command.');
-    return this.exec(['-s', serial, 'shell', command], timeoutMs, sensitive);
+    return this.exec(['-s', serial, 'shell', command], timeoutMs, sensitive, signal);
   }
 
   private clearDeviceCaches(): void {
@@ -890,8 +936,33 @@ export class AdbBridge {
    */
   async dumpUiHierarchy(
     serial: string,
-    options?: { forceFresh?: boolean; maxAgeMs?: number; onSnapshot?: (snapshot: HierarchySnapshot) => void }
+    options?: {
+      forceFresh?: boolean;
+      maxAgeMs?: number;
+      onSnapshot?: (snapshot: HierarchySnapshot) => void;
+      signal?: AbortSignal;
+      deadlineAt?: number;
+    }
   ): Promise<string> {
+    const signal = options?.signal;
+    const deadlineAt = options?.deadlineAt;
+    const isExpired = (): boolean => deadlineAt !== undefined && Date.now() >= deadlineAt;
+    const ensureActive = (): void => {
+      if (signal?.aborted) {
+        throw createAbortError('UI hierarchy dump aborted');
+      }
+      if (isExpired()) {
+        throw createAbortError('UI hierarchy dump deadline exceeded');
+      }
+    };
+    const boundedTimeout = (capMs: number): number => {
+      ensureActive();
+      if (deadlineAt === undefined) return capMs;
+      return Math.max(1, Math.min(capMs, deadlineAt - Date.now()));
+    };
+
+    ensureActive();
+
     const maxAgeMs = options?.maxAgeMs ?? 750;
     if (!options?.forceFresh) {
       const cached = this.cachedHierarchy.get(serial);
@@ -902,6 +973,9 @@ export class AdbBridge {
     }
 
     const rememberSnapshot = (xml: string): void => {
+      if (signal?.aborted || isExpired()) {
+        return;
+      }
       const timestamp = Date.now();
       this.cachedHierarchy.set(serial, { xml, timestamp });
       options?.onSnapshot?.({ serial, xml, timestamp });
@@ -909,41 +983,66 @@ export class AdbBridge {
 
     // 0. Primary Fast Path: in-memory DEX inspection (sub-200ms direct stdout, zero disk flash overhead)
     try {
-      const fastXml = await InspectHelper.dumpHierarchy(this, serial);
+      ensureActive();
+      const fastXml = await InspectHelper.dumpHierarchy(this, serial, { signal, deadlineAt });
+      ensureActive();
       if (fastXml && fastXml.includes('<hierarchy')) {
         rememberSnapshot(fastXml);
         return fastXml;
       }
-    } catch {
+    } catch (err) {
+      if (signal?.aborted || isAbortError(err) || isExpired()) {
+        throw isAbortError(err) ? err : createAbortError('UI hierarchy dump deadline exceeded');
+      }
       // Fall through to standard uiautomator dump on any DEX execution or reflection anomaly
     }
 
+    ensureActive();
+
     const sanitizedSerial = serial.replace(/[^a-zA-Z0-9_-]/g, '_');
     const dumpPath = `/data/local/tmp/devgen_dump_${sanitizedSerial}.xml`;
+    let wroteDumpFile = false;
     try {
       try {
         // 1. First attempt: use --compressed for cleaner tokens and speed. Overwrite in-place without rm overhead.
+        const attempt1Timeout = boundedTimeout(3500);
+        wroteDumpFile = true;
         const res = await this.executeShell(
           serial,
           `uiautomator dump --compressed ${dumpPath} && cat ${dumpPath}`,
-          3500
+          attempt1Timeout,
+          false,
+          signal
         );
+        ensureActive();
         if (res && res.includes('<hierarchy')) {
           const finalXml = res.slice(res.indexOf('<hierarchy')).trim();
           rememberSnapshot(finalXml);
           return finalXml;
         }
-      } catch {
+      } catch (err) {
+        if (signal?.aborted || isAbortError(err) || isExpired()) {
+          throw isAbortError(err) ? err : createAbortError('UI hierarchy dump deadline exceeded');
+        }
         // Fallback on transient motion
       }
 
-      // 2. Retry with standard dump
-      await new Promise((r) => setTimeout(r, 100));
+      // 2. Retry with standard dump only if sufficient budget remains
+      ensureActive();
+      if (deadlineAt !== undefined && deadlineAt - Date.now() <= 100) {
+        throw createAbortError('UI hierarchy dump deadline exceeded');
+      }
+      await sleepAbortable(100, signal);
+      const attempt2Timeout = boundedTimeout(4000);
+      wroteDumpFile = true;
       const res = await this.executeShell(
         serial,
         `uiautomator dump ${dumpPath} && cat ${dumpPath}`,
-        4000
+        attempt2Timeout,
+        false,
+        signal
       );
+      ensureActive();
       if (res && res.includes('<hierarchy')) {
         const finalXml = res.slice(res.indexOf('<hierarchy')).trim();
         rememberSnapshot(finalXml);
@@ -955,7 +1054,10 @@ export class AdbBridge {
       }
       return finalXml;
     } finally {
-      await this.executeShell(serial, `rm -f ${dumpPath}`).catch(() => '');
+      if (wroteDumpFile) {
+        // Always clean up temp dump file with a bounded non-aborted shell call, even after cancellation.
+        await this.executeShell(serial, `rm -f ${dumpPath}`, 2000).catch(() => '');
+      }
     }
   }
 
