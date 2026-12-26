@@ -2893,7 +2893,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
     let legacySetCalls = 0;
     let stdinSetCalls = 0;
     const commands: string[] = [];
-    ClipboardHelper.setClipboard = async () => { legacySetCalls++; };
+    ClipboardHelper.setClipboard = async () => { legacySetCalls++; return true; };
     ClipboardHelper.setClipboardWithStdin = async () => { stdinSetCalls++; return true; };
     const bridge = {
       resolveActiveSerial: async () => 'legacy-route-serial',
@@ -2926,7 +2926,7 @@ test('Phase 2: clean-room DevGenClip contract, stdin transport, nonce-guarded cl
     const originalStdinSet = ClipboardHelper.setClipboardWithStdin;
     let legacySetCalls = 0;
     let stdinSetCalls = 0;
-    ClipboardHelper.setClipboard = async () => { legacySetCalls++; };
+    ClipboardHelper.setClipboard = async () => { legacySetCalls++; return true; };
     ClipboardHelper.setClipboardWithStdin = async () => { stdinSetCalls++; return true; };
     const bridge = {
       resolveActiveSerial: async () => 'legacy-optout-serial',
