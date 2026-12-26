@@ -3750,4 +3750,238 @@ test('PR-B: verification-first cleanup order, 1x 250ms retry, strict normalizati
   }
 });
 
+test('PR-B deadline: 1500ms total verification wall-clock cap, retry gating, late-read rejection, and cleanup', async (t) => {
+  const serial = 'prb-deadline-serial';
+  const payload = 'বাংলা-deadline-test';
+  const fakeDex: CleanRoomDexArtifact = {
+    base64: Buffer.from('dex\n038\0prb-deadline-dex', 'ascii').toString('base64'),
+    expectedSha256: crypto.createHash('sha256').update(Buffer.from('dex\n038\0prb-deadline-dex', 'ascii')).digest('hex'),
+  };
+  const emptyXml = '<hierarchy><node package="com.example" class="android.widget.EditText" focused="true" text="" bounds="[0,0][100,100]"/></hierarchy>';
+  const matchXml = `<hierarchy><node package="com.example" class="android.widget.EditText" focused="true" text="${payload}" bounds="[0,0][100,100]"/></hierarchy>`;
+
+  const origValidate = ClipboardHelper.validateCleanRoomArtifact;
+  const origSet = ClipboardHelper.setClipboardWithStdin;
+  const origClearDetail = ClipboardHelper.clearClipboardWithDetail;
+  const realDateNow = Date.now;
+
+  t.after(() => {
+    Date.now = realDateNow;
+    ClipboardHelper.validateCleanRoomArtifact = origValidate;
+    ClipboardHelper.setClipboardWithStdin = origSet;
+    ClipboardHelper.clearClipboardWithDetail = origClearDetail;
+  });
+
+  const makeHarness = (events: string[], dumpImpl: () => Promise<string>) => {
+    ClipboardHelper.validateCleanRoomArtifact = () => {};
+    ClipboardHelper.setClipboardWithStdin = async () => { events.push('set'); return true; };
+    ClipboardHelper.clearClipboardWithDetail = async () => { events.push('clear'); return { status: 'CLEARED' }; };
+    return {
+      resolveActiveSerial: async () => serial,
+      invalidateHierarchyCache: () => {},
+      executeShell: async (_s: string, cmd: string) => {
+        if (cmd === 'input keyevent 279') events.push('paste');
+        return '';
+      },
+      dumpUiHierarchy: dumpImpl,
+    } as unknown as AdbBridge;
+  };
+
+  // 1. First hierarchy read consumes most of the deadline (1300ms elapsed; 200ms <= 250ms left)
+  //    and exact boundary (1250ms elapsed; 250ms left = 0ms for second read).
+  for (const elapsed of [1300, 1250]) {
+    const events: string[] = [];
+    let dumpCount = 0;
+    let clockOffset = 0;
+    const base = realDateNow();
+    Date.now = () => base + clockOffset;
+    const bridge = makeHarness(events, async () => {
+      dumpCount++;
+      events.push(`verify_${dumpCount}`);
+      clockOffset += elapsed;
+      return emptyXml;
+    });
+    const res = await new TouchEngine(bridge).inputText(payload, {
+      serial,
+      verifyDelivery: true,
+      dismissKeyboard: false,
+      useCleanRoomClipboard: true,
+      cleanRoomDex: fakeDex,
+    });
+    Date.now = realDateNow;
+    assert.equal(dumpCount, 1, `no retry should start when ${1500 - elapsed}ms remains`);
+    assert.equal(res.pasteVerification, 'UNVERIFIABLE');
+    assert.equal(res.clipboardCleanup, 'CLEARED');
+    assert.deepEqual(events, ['set', 'paste', 'verify_1', 'clear']);
+    assert.match(res.details, /insufficient verification budget/i);
+    assert.equal(res.details.includes(payload), false);
+  }
+
+  // 2a. First hierarchy read exceeds the deadline and returns matching XML -> must NOT report VERIFIED_EXACT.
+  {
+    const events: string[] = [];
+    let dumpCount = 0;
+    let clockOffset = 0;
+    const base = realDateNow();
+    Date.now = () => base + clockOffset;
+    const bridge = makeHarness(events, async () => {
+      dumpCount++;
+      events.push(`verify_${dumpCount}`);
+      clockOffset += 1600;
+      return matchXml;
+    });
+    const res = await new TouchEngine(bridge).inputText(payload, {
+      serial,
+      verifyDelivery: true,
+      dismissKeyboard: false,
+      useCleanRoomClipboard: true,
+      cleanRoomDex: fakeDex,
+    });
+    Date.now = realDateNow;
+    assert.equal(dumpCount, 1);
+    assert.equal(res.pasteVerification, 'UNVERIFIABLE');
+    assert.equal(res.verificationSnapshot, undefined);
+    assert.equal(res.clipboardCleanup, 'CLEARED');
+    assert.deepEqual(events, ['set', 'paste', 'verify_1', 'clear']);
+    assert.match(res.details, /verification deadline exceeded/i);
+    assert.equal(res.details.includes(payload), false);
+  }
+
+  // 2b. Real wall-clock timeout: hanging first hierarchy read is bounded by the 1500ms deadline.
+  {
+    const events: string[] = [];
+    let dumpCount = 0;
+    let resolveDeferred: ((xml: string) => void) | undefined;
+    let settledBeforeReturn = false;
+    const bridge = makeHarness(events, () => {
+      dumpCount++;
+      events.push(`verify_${dumpCount}`);
+      return new Promise<string>((resolve) => {
+        resolveDeferred = (xml) => {
+          settledBeforeReturn = true;
+          resolve(xml);
+        };
+      });
+    });
+    t.after(() => resolveDeferred?.(matchXml));
+    const started = realDateNow();
+    const res = await new TouchEngine(bridge).inputText(payload, {
+      serial,
+      verifyDelivery: true,
+      dismissKeyboard: false,
+      useCleanRoomClipboard: true,
+      cleanRoomDex: fakeDex,
+    });
+    const wallElapsed = realDateNow() - started;
+    assert.equal(settledBeforeReturn, false, 'inputText must not wait for hanging hierarchy read');
+    assert.ok(wallElapsed >= 1400, `expected deadline wait near 1500ms, got ${wallElapsed}ms`);
+    assert.equal(dumpCount, 1);
+    assert.equal(res.pasteVerification, 'UNVERIFIABLE');
+    assert.equal(res.verificationSnapshot, undefined);
+    assert.equal(res.clipboardCleanup, 'CLEARED');
+    assert.deepEqual(events, ['set', 'paste', 'verify_1', 'clear']);
+    resolveDeferred?.(matchXml);
+  }
+
+  // 3a. Retry delay and second read remain within total 1500ms budget -> VERIFIED_EXACT + cleanup.
+  {
+    const events: string[] = [];
+    let dumpCount = 0;
+    const started = realDateNow();
+    const bridge = makeHarness(events, async () => {
+      dumpCount++;
+      events.push(`verify_${dumpCount}`);
+      return dumpCount === 1 ? emptyXml : matchXml;
+    });
+    const res = await new TouchEngine(bridge).inputText(payload, {
+      serial,
+      verifyDelivery: true,
+      dismissKeyboard: false,
+      useCleanRoomClipboard: true,
+      cleanRoomDex: fakeDex,
+    });
+    const wallElapsed = realDateNow() - started;
+    assert.ok(wallElapsed < 1500, `retry + second read exceeded 1500ms budget (${wallElapsed}ms)`);
+    assert.equal(dumpCount, 2);
+    assert.equal(res.pasteVerification, 'VERIFIED_EXACT');
+    assert.equal(res.clipboardCleanup, 'CLEARED');
+    assert.deepEqual(events, ['set', 'paste', 'verify_1', 'verify_2', 'clear']);
+  }
+
+  // 3b. Retry starts within budget, second read exceeds remaining budget -> bounded UNVERIFIABLE + cleanup.
+  {
+    const events: string[] = [];
+    let dumpCount = 0;
+    let clockOffset = 0;
+    const realStart = realDateNow();
+    let resolveSecond: ((xml: string) => void) | undefined;
+    Date.now = () => realDateNow() + clockOffset;
+    const bridge = makeHarness(events, () => {
+      dumpCount++;
+      events.push(`verify_${dumpCount}`);
+      if (dumpCount === 1) {
+        clockOffset += 1150;
+        return Promise.resolve(emptyXml);
+      }
+      return new Promise<string>((resolve) => {
+        resolveSecond = resolve;
+      });
+    });
+    t.after(() => resolveSecond?.(matchXml));
+    const res = await new TouchEngine(bridge).inputText(payload, {
+      serial,
+      verifyDelivery: true,
+      dismissKeyboard: false,
+      useCleanRoomClipboard: true,
+      cleanRoomDex: fakeDex,
+    });
+    const wallElapsed = realDateNow() - realStart;
+    Date.now = realDateNow;
+    assert.equal(dumpCount, 2);
+    assert.ok(wallElapsed < 1000, `second read must use remaining budget only, got ${wallElapsed}ms`);
+    assert.equal(res.pasteVerification, 'UNVERIFIABLE');
+    assert.equal(res.clipboardCleanup, 'CLEARED');
+    assert.deepEqual(events, ['set', 'paste', 'verify_1', 'verify_2', 'clear']);
+    assert.match(res.details, /verification deadline exceeded/i);
+    resolveSecond?.(matchXml);
+  }
+
+  // 4. Timer overshoot crosses deadline during retry sleep -> second read NEVER starts.
+  {
+    const events: string[] = [];
+    let dumpCount = 0;
+    let clockOffset = 0;
+    let verifyReadsSeen = 0;
+    Date.now = () => {
+      const now = realDateNow() + clockOffset;
+      return now;
+    };
+    const bridge = makeHarness(events, async () => {
+      dumpCount++;
+      verifyReadsSeen++;
+      events.push(`verify_${dumpCount}`);
+      // First read leaves ~300ms (allows entering 250ms retry), then clock advances past deadline before loop checks again.
+      clockOffset += 1200;
+      setTimeout(() => {
+        clockOffset += 200;
+      }, 50);
+      return emptyXml;
+    });
+    const res = await new TouchEngine(bridge).inputText(payload, {
+      serial,
+      verifyDelivery: true,
+      dismissKeyboard: false,
+      useCleanRoomClipboard: true,
+      cleanRoomDex: fakeDex,
+    });
+    Date.now = realDateNow;
+    assert.equal(verifyReadsSeen, 1, 'second read must not start after deadline overshoot');
+    assert.equal(dumpCount, 1);
+    assert.equal(res.pasteVerification, 'UNVERIFIABLE');
+    assert.equal(res.clipboardCleanup, 'CLEARED');
+    assert.deepEqual(events, ['set', 'paste', 'verify_1', 'clear']);
+    assert.match(res.details, /verification deadline exceeded/i);
+  }
+});
+
 

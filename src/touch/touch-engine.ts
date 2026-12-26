@@ -771,12 +771,42 @@ export class TouchEngine {
     try {
       if (shouldVerify) {
         // Hybrid verification-first lifecycle: observe field contents BEFORE cleanup or keyboard dismissal.
-        // Owner decision: allow exactly one 250ms retry on a transiently empty focused field within 1500ms cap.
+        // Owner decision: allow exactly one 250ms retry on a transiently empty focused field within 1500ms total wall-clock deadline.
         const verifyStartedAt = Date.now();
+        const verifyDeadlineAt = verifyStartedAt + VERIFY_TOTAL_CAP_MS;
         let retriedEmpty = false;
+        const dumpWithDeadline = async (
+          remainingMs: number
+        ): Promise<{ timedOut: true } | { timedOut: false; xml: string }> => {
+          if (remainingMs <= 0) return { timedOut: true };
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const dumpPromise = this.bridge.dumpUiHierarchy(activeSerial, { forceFresh: true });
+          try {
+            return await Promise.race([
+              dumpPromise.then((xml) => ({ timedOut: false as const, xml })),
+              new Promise<{ timedOut: true }>((resolve) => {
+                timer = setTimeout(() => resolve({ timedOut: true }), remainingMs);
+              }),
+            ]);
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
+        };
         try {
           while (true) {
-            const xml = await this.bridge.dumpUiHierarchy(activeSerial, { forceFresh: true });
+            const remainingBeforeRead = verifyDeadlineAt - Date.now();
+            if (remainingBeforeRead <= 0) {
+              pasteVerification = 'UNVERIFIABLE';
+              verificationNote = ' [Input observation: UNVERIFIABLE — verification deadline exceeded; field contents and input delivery are unconfirmed]';
+              break;
+            }
+            const dumpResult = await dumpWithDeadline(remainingBeforeRead);
+            if (dumpResult.timedOut || Date.now() > verifyDeadlineAt) {
+              pasteVerification = 'UNVERIFIABLE';
+              verificationNote = ' [Input observation: UNVERIFIABLE — verification deadline exceeded; field contents and input delivery are unconfirmed]';
+              break;
+            }
+            const xml = dumpResult.xml;
             if (xml.includes('<hierarchy')) {
               verificationSnapshot = {
                 serial: activeSerial,
@@ -832,14 +862,16 @@ export class TouchEngine {
               break;
             }
 
-            if (
-              actualText.length === 0 &&
-              !retriedEmpty &&
-              Date.now() - verifyStartedAt + VERIFY_EMPTY_RETRY_DELAY_MS <= VERIFY_TOTAL_CAP_MS
-            ) {
-              retriedEmpty = true;
-              await new Promise((r) => setTimeout(r, VERIFY_EMPTY_RETRY_DELAY_MS));
-              continue;
+            if (actualText.length === 0 && !retriedEmpty) {
+              const remainingForRetry = verifyDeadlineAt - Date.now();
+              if (remainingForRetry > VERIFY_EMPTY_RETRY_DELAY_MS) {
+                retriedEmpty = true;
+                await new Promise((r) => setTimeout(r, VERIFY_EMPTY_RETRY_DELAY_MS));
+                continue;
+              }
+              pasteVerification = 'UNVERIFIABLE';
+              verificationNote = ' [Input observation: UNVERIFIABLE — insufficient verification budget remaining for retry; field contents and input delivery are unconfirmed]';
+              break;
             }
 
             pasteVerification = 'MISMATCHED';
