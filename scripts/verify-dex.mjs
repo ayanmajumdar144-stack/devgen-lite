@@ -64,6 +64,46 @@ function extractAndVerifyDexPayload({ rootDir, name, label, tsWrapper, base64Con
 }
 
 /**
+ * Extracts the body of a named function declaration using brace depth matching so per-function
+ * ordering checks cannot accidentally match calls inside a sibling function.
+ */
+function extractFunctionBody(source, fnName) {
+  const sigRegex = new RegExp(`(?:async\\s+)?function\\s+${fnName}\\s*\\(`);
+  const match = sigRegex.exec(source);
+  if (!match) return undefined;
+  const openBrace = source.indexOf('{', match.index);
+  if (openBrace < 0) return undefined;
+  let depth = 0;
+  for (let i = openBrace; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        return source.slice(openBrace + 1, i);
+      }
+    }
+  }
+  return undefined;
+}
+
+function assertSdkCheckBeforeDeploy(source, fnName) {
+  const body = extractFunctionBody(source, fnName);
+  if (!body) {
+    throw new Error(
+      `Support-boundary policy violation: could not locate ${fnName}() in clipboard-helper.ts.`
+    );
+  }
+  const sdkCheckIdx = body.indexOf('await assertSupportedCleanRoomSdk(bridge, serial, options);');
+  const deployIdx = body.indexOf('await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions);');
+  if (sdkCheckIdx < 0 || deployIdx < 0 || sdkCheckIdx > deployIdx) {
+    throw new Error(
+      `Support-boundary policy violation: ${fnName}() must enforce assertSupportedCleanRoomSdk strictly before ensureDeployerSafe.`
+    );
+  }
+}
+
+/**
  * Parses the frozen string-array entries inside `TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST`.
  * Rejects comments, dynamic expressions, malformed empty entries, or non-hex values so only
  * exact 64-char lowercase SHA-256 literals (with at most one trailing comma) pass.
@@ -212,13 +252,8 @@ export function verifyProductionTargetConsistency(rootDir, manifest) {
         'Support-boundary policy violation: AdbBridge must restrict CLEAN_ROOM_SUPPORTED_SDK_LEVELS strictly to [34].'
       );
     }
-    const sdkCheckIdx = source.indexOf('await assertSupportedCleanRoomSdk(bridge, serial, options);');
-    const setDeployIdx = source.indexOf('await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions);');
-    if (sdkCheckIdx < 0 || setDeployIdx < 0 || sdkCheckIdx > setDeployIdx) {
-      throw new Error(
-        'Support-boundary policy violation: ClipboardHelper.setClipboardWithStdin must enforce assertSupportedCleanRoomSdk strictly before ensureDeployerSafe.'
-      );
-    }
+    assertSdkCheckBeforeDeploy(source, 'setClipboardWithStdinWithAllowlist');
+    assertSdkCheckBeforeDeploy(source, 'clearClipboardDetailWithAllowlist');
     if (
       !/err\.code\s*===\s*'UNSUPPORTED_API_LEVEL'[\s\S]{0,300}reason:\s*'UNSUPPORTED_API_LEVEL'[\s\S]{0,200}throw\s+new\s+TextInputError/.test(
         engineSource

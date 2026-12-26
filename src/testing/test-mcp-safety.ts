@@ -5827,6 +5827,28 @@ test('PR #27 support boundary: clean-room enforces Android 14 (API 34) fail-clos
     }
     assert.equal(legacyCalls, 0, 'unsupported API levels must never silently fall back to legacyEmbedded');
 
+    // 5b. Internal programmatic explicit opt-out (useCleanRoomClipboard: false) remains available
+    //     without API 34 gating; unreachable from MCP because tool schemas reject unknown properties.
+    for (const optOutSdk of [33, undefined] as const) {
+      let optOutLegacyCalls = 0;
+      ClipboardHelper.setClipboard = async () => { optOutLegacyCalls++; return true; };
+      const optOutBridge = {
+        resolveActiveSerial: async () => `optout-${optOutSdk ?? 'unknown'}`,
+        invalidateHierarchyCache: () => {},
+        getSdkVersion: async () => optOutSdk,
+        executeShell: async () => '',
+        executeShellWithStdinResult: async () => { throw new Error('opt-out must not use clean-room stdin'); },
+      } as unknown as AdbBridge;
+      const optOutRes = await new TouchEngine(optOutBridge).inputText('OptOut-বাংলা-legacy', {
+        verifyDelivery: false,
+        dismissKeyboard: false,
+        useCleanRoomClipboard: false,
+      });
+      assert.equal(optOutRes.success, true);
+      assert.equal(optOutLegacyCalls, 1, `explicit programmatic opt-out must route to legacy for SDK=${optOutSdk}`);
+    }
+    ClipboardHelper.setClipboard = async () => { legacyCalls++; return true; };
+
     // 6. AdbBridge.getSdkVersion() strict parsing, caching valid positive int only, non-positive timeout guard
     const probeBridge = new AdbBridge({ adbPath: '__DISABLED__', defaultTimeoutMs: 5000 });
     let calls = 0;

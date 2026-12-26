@@ -360,12 +360,15 @@ test('verifyProductionTargetConsistency rejects drift between manifest activeTar
     const validBridge =
       'export const CLEAN_ROOM_SUPPORTED_SDK_LEVELS: readonly number[] = Object.freeze([34]);\n' +
       'if (!hasShellV2) { throw new Error(SHELL_V2_UNAVAILABLE_MESSAGE); }\n';
-    const writeCleanWrapper = (entries) => {
+    const writeCleanWrapper = (entries, setBody, clearBody) => {
+      const defaultSetBody = 'await assertSupportedCleanRoomSdk(bridge, serial, options); await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions);';
+      const defaultClearBody = 'await assertSupportedCleanRoomSdk(bridge, serial, options); await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions);';
       fs.writeFileSync(
         wrapperFile,
         `const ACTIVE_CLIP_TARGET: 'legacyEmbedded' | 'cleanRoom' = 'cleanRoom';\n` +
         `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze([${entries}]);\n` +
-        `async function f() { await assertSupportedCleanRoomSdk(bridge, serial, options); await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions); }\n` +
+        `async function setClipboardWithStdinWithAllowlist() { ${setBody ?? defaultSetBody} }\n` +
+        `async function clearClipboardDetailWithAllowlist() { ${clearBody ?? defaultClearBody} }\n` +
         `class ClipboardHelper { static async setClipboard() { await ensureDeployerSafe(legacyDeployer, b, s); } }\n`,
         'utf8'
       );
@@ -439,18 +442,36 @@ test('verifyProductionTargetConsistency rejects drift between manifest activeTar
     );
     fs.writeFileSync(bridgeFile, validBridge, 'utf8');
 
-    // SDK check placed AFTER DEX deployment fails
-    fs.writeFileSync(
-      wrapperFile,
-      `const ACTIVE_CLIP_TARGET: 'legacyEmbedded' | 'cleanRoom' = 'cleanRoom';\n` +
-      `const TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST: readonly string[] = Object.freeze(['${cleanSha}']);\n` +
-      `async function f() { await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions); await assertSupportedCleanRoomSdk(bridge, serial, options); }\n` +
-      `class ClipboardHelper { static async setClipboard() { await ensureDeployerSafe(legacyDeployer, b, s); } }\n`,
-      'utf8'
+    // SDK check placed AFTER DEX deployment in SET path fails
+    writeCleanWrapper(
+      `'${cleanSha}'`,
+      'await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions); await assertSupportedCleanRoomSdk(bridge, serial, options);'
     );
     assert.throws(
       () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
-      /assertSupportedCleanRoomSdk strictly before ensureDeployerSafe/
+      /setClipboardWithStdinWithAllowlist\(\) must enforce assertSupportedCleanRoomSdk strictly before ensureDeployerSafe/
+    );
+
+    // Missing API-level check in CLEAR path fails
+    writeCleanWrapper(
+      `'${cleanSha}'`,
+      undefined,
+      'await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions);'
+    );
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+      /clearClipboardDetailWithAllowlist\(\) must enforce assertSupportedCleanRoomSdk strictly before ensureDeployerSafe/
+    );
+
+    // API-level check placed AFTER DEX deployment in CLEAR path fails
+    writeCleanWrapper(
+      `'${cleanSha}'`,
+      undefined,
+      'await ensureDeployerSafe(targetDeployer, bridge, serial, dexOptions); await assertSupportedCleanRoomSdk(bridge, serial, options);'
+    );
+    assert.throws(
+      () => verifyProductionTargetConsistency(tempRoot, cleanManifest()),
+      /clearClipboardDetailWithAllowlist\(\) must enforce assertSupportedCleanRoomSdk strictly before ensureDeployerSafe/
     );
     writeCleanWrapper(`'${cleanSha}'`);
 
