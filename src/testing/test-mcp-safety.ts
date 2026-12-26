@@ -2050,7 +2050,9 @@ test('Phase 1 privacy: centralized redaction protects password and editable fiel
       };
       const xml1 = await b1.dumpUiHierarchy('clean-dev-1', { forceFresh: true });
       assert.match(xml1, /<hierarchy/);
-      assert.ok(cmds1.some((c) => c === 'rm -f /data/local/tmp/devgen_dump_clean-dev-1.xml'), 'Attempt 1 success must clean up temp XML');
+      const dump1Match = /uiautomator dump --compressed (\/data\/local\/tmp\/devgen_dump_clean-dev-1_[0-9a-f]{32}\.xml)/.exec(cmds1[0] ?? '');
+      assert.ok(dump1Match, 'Attempt 1 must use a per-invocation 32-hex temp dump path');
+      assert.ok(cmds1.some((c) => c === `rm -f ${dump1Match[1]}`), 'Attempt 1 success must clean up its exact temp XML');
 
       // Attempt 1 + Attempt 2 failure
       const cmds2: string[] = [];
@@ -2061,7 +2063,11 @@ test('Phase 1 privacy: centralized redaction protects password and editable fiel
         return '';
       };
       await assert.rejects(b2.dumpUiHierarchy('clean-dev-2', { forceFresh: true }), /dump failed/);
-      assert.ok(cmds2.some((c) => c === 'rm -f /data/local/tmp/devgen_dump_clean-dev-2.xml'), 'Attempt 2 failure must clean up temp XML');
+      const dump2MatchA = /uiautomator dump --compressed (\/data\/local\/tmp\/devgen_dump_clean-dev-2_[0-9a-f]{32}\.xml)/.exec(cmds2[0] ?? '');
+      const dump2MatchB = /uiautomator dump (\/data\/local\/tmp\/devgen_dump_clean-dev-2_[0-9a-f]{32}\.xml)/.exec(cmds2[1] ?? '');
+      assert.ok(dump2MatchA && dump2MatchB, 'Stage 1 and Stage 2 must each use a 32-hex temp dump path');
+      assert.notEqual(dump2MatchA[1], dump2MatchB[1], 'Stage 1 and Stage 2 must use distinct temp dump paths');
+      assert.ok(cmds2.some((c) => c === `rm -f ${dump2MatchA[1]} ${dump2MatchB[1]}`), 'Attempt 2 failure must clean up both exact temp XML paths');
 
       // Fast path success does NOT invoke rm -f
       InspectHelper.dumpHierarchy = async () => '<hierarchy><node text="fast"/></hierarchy>';
@@ -4128,8 +4134,11 @@ test('PR-B cancellation: AbortSignal cancels underlying ADB process, blocks fall
       false,
       'Stage 2 fallback dump must not start after abort'
     );
-    const cleanup = commands.find((c) => c.cmd === `rm -f /data/local/tmp/devgen_dump_${serial}.xml`);
-    assert.ok(cleanup, 'temp dump file cleanup must run even after abort');
+    const stage1DumpCmd = commands.find((c) => c.cmd.includes('uiautomator dump --compressed'))?.cmd ?? '';
+    const stage1DumpMatch = /uiautomator dump --compressed (\/data\/local\/tmp\/devgen_dump_prb-cancel-s1_[0-9a-f]{32}\.xml)/.exec(stage1DumpCmd);
+    assert.ok(stage1DumpMatch, 'Stage 1 must use a per-invocation 32-hex temp dump path');
+    const cleanup = commands.find((c) => c.cmd === `rm -f ${stage1DumpMatch[1]}`);
+    assert.ok(cleanup, 'temp dump file cleanup must run for the exact invocation path even after abort');
     assert.equal(cleanup.hasSignal, false, 'cleanup rm -f must not receive the expired AbortSignal');
     assert.equal(cleanup.timeoutMs, 2000, 'cleanup rm -f must be bounded');
     assert.equal(snapshotCalled, false);
@@ -4174,7 +4183,7 @@ test('PR-B cancellation: AbortSignal cancels underlying ADB process, blocks fall
           }, { once: true });
         });
       }
-      if (cmd === `rm -f /data/local/tmp/devgen_dump_${serial}.xml`) {
+      if (new RegExp(`^rm -f /data/local/tmp/devgen_dump_${serial}_[0-9a-f]{32}\\.xml$`).test(cmd)) {
         events.push('temp_rm');
       }
       return '';
@@ -4471,6 +4480,180 @@ test('PR-B Stage 0 DEX deployer cancellation: abort verification/deploy, lock sa
       'no deploy, DevGenInspect, uiautomator, or rm -f command may start after Stage 0 deployment abort'
     );
     assert.equal(snapshotCalled, false);
+  }
+});
+
+test('Gate 4 Task 1: per-invocation CSPRNG temp dump paths isolate concurrent dumps, abort, timeout, and late remote writes', async (t) => {
+  const origDump = InspectHelper.dumpHierarchy;
+  t.after(() => {
+    InspectHelper.dumpHierarchy = origDump;
+  });
+  InspectHelper.dumpHierarchy = async () => undefined;
+
+  const dumpPathPattern = (serial: string) =>
+    new RegExp(`uiautomator dump(?: --compressed)? (/data/local/tmp/devgen_dump_${serial}_[0-9a-f]{32}\\.xml)`);
+
+  // 1. Concurrent dumps on same serial use distinct paths; aborting A leaves B intact and late write cannot overwrite B
+  {
+    const serial = 'g4-t1-concurrent';
+    const b = new AdbBridge();
+    const remoteFiles = new Map<string, string>();
+    const rmCalls: Array<{ path: string; hasSignal: boolean; timeoutMs?: number }> = [];
+    const seenPaths: string[] = [];
+    let releaseB: (() => void) | undefined;
+    let lateWriteToA: (() => void) | undefined;
+    const ctrlA = new AbortController();
+
+    b.executeShell = async (_s, cmd, timeoutMs, _sensitive, signal) => {
+      const m = dumpPathPattern(serial).exec(cmd);
+      if (m) {
+        const p = m[1];
+        seenPaths.push(p);
+        if (seenPaths.length === 1) {
+          // Invocation A: aborted mid-flight; remote process finishes writing late into A's file only.
+          return new Promise<string>((resolve, reject) => {
+            lateWriteToA = () => {
+              remoteFiles.set(p, '<hierarchy><node text="late-A"/></hierarchy>');
+              resolve('<hierarchy><node text="late-A"/></hierarchy>');
+            };
+            signal?.addEventListener('abort', () => reject(createAbortError('A aborted')), { once: true });
+          });
+        }
+        // Invocation B: completes cleanly with its own file while A is aborted.
+        return new Promise<string>((resolve) => {
+          releaseB = () => {
+            remoteFiles.set(p, '<hierarchy><node text="clean-B"/></hierarchy>');
+            resolve(remoteFiles.get(p)!);
+          };
+        });
+      }
+      if (cmd.startsWith('rm -f ')) {
+        const target = cmd.slice('rm -f '.length);
+        assert.equal(target.includes('*'), false, 'cleanup must never use wildcards');
+        rmCalls.push({ path: target, hasSignal: Boolean(signal), timeoutMs });
+        remoteFiles.delete(target);
+        return '';
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    };
+
+    const pA = b.dumpUiHierarchy(serial, { forceFresh: true, signal: ctrlA.signal, deadlineAt: Date.now() + 2000 });
+    const pB = b.dumpUiHierarchy(serial, { forceFresh: true, deadlineAt: Date.now() + 2000 });
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(seenPaths.length, 2, 'both concurrent invocations should have started');
+    const [pathA, pathB] = seenPaths;
+    assert.notEqual(pathA, pathB, 'concurrent invocations must use distinct CSPRNG temp paths');
+
+    // Abort A while B is still active; A's cleanup must delete only pathA.
+    ctrlA.abort(createAbortError('abort invocation A'));
+    await assert.rejects(pA, (err: unknown) => isAbortError(err));
+    assert.deepEqual(
+      rmCalls.map((c) => c.path),
+      [pathA],
+      'aborting invocation A must clean up only pathA and never touch pathB'
+    );
+    assert.equal(rmCalls[0].hasSignal, false, 'cleanup rm -f must not receive expired AbortSignal');
+    assert.equal(rmCalls[0].timeoutMs, 2000, 'cleanup rm -f must remain bounded');
+
+    // Complete B; late remote write into A's path must NOT affect B's returned XML or cache.
+    releaseB?.();
+    const xmlB = await pB;
+    assert.match(xmlB, /clean-B/);
+    lateWriteToA?.();
+    await new Promise((r) => setTimeout(r, 15));
+
+    const cached = await b.dumpUiHierarchy(serial, { forceFresh: false });
+    assert.match(cached, /clean-B/, 'late remote write from A must not overwrite B in cache');
+    assert.deepEqual(
+      rmCalls.map((c) => c.path),
+      [pathA, pathB],
+      'normal completion of B must remove only exact pathB'
+    );
+    assert.equal(remoteFiles.has(pathB), false, 'pathB must be removed after B completes');
+  }
+
+  // 2. Timeout path attempts bounded cleanup of only its own exact temp file
+  {
+    const serial = 'g4-t1-timeout';
+    const b = new AdbBridge();
+    const cmds: Array<{ cmd: string; hasSignal: boolean; timeoutMs?: number }> = [];
+    b.executeShell = async (_s, cmd, timeoutMs, _sensitive, signal) => {
+      cmds.push({ cmd, hasSignal: Boolean(signal), timeoutMs });
+      if (cmd.includes('uiautomator dump --compressed')) {
+        throw new Error('ADB command timed out after 1000ms [sensitive payload omitted]');
+      }
+      if (cmd.includes('uiautomator dump ')) {
+        throw new Error('ADB command timed out after 1000ms [sensitive payload omitted]');
+      }
+      return '';
+    };
+
+    await assert.rejects(b.dumpUiHierarchy(serial, { forceFresh: true }), /timed out/);
+    const firstDump = dumpPathPattern(serial).exec(cmds[0]?.cmd ?? '');
+    const secondDump = dumpPathPattern(serial).exec(cmds[1]?.cmd ?? '');
+    assert.ok(firstDump && secondDump, 'timeout attempts must use unique 32-hex dump paths');
+    assert.notEqual(firstDump[1], secondDump[1], 'Stage 1 and Stage 2 must use distinct CSPRNG temp paths');
+    const rmCmd = cmds.find((c) => c.cmd.startsWith('rm -f '));
+    assert.ok(rmCmd, 'timeout path must attempt bounded cleanup');
+    assert.equal(rmCmd.cmd, `rm -f ${firstDump[1]} ${secondDump[1]}`, 'timeout cleanup must delete only its exact attempt files');
+    assert.equal(rmCmd.hasSignal, false);
+    assert.equal(rmCmd.timeoutMs, 2000);
+  }
+
+  // 3. Same-invocation race: late Stage 1 write after Stage 2 starts & completes cannot contaminate Stage 2 or cache
+  {
+    const serial = 'g4-t1-stage1-late';
+    const b = new AdbBridge();
+    const remoteFiles = new Map<string, string>();
+    const rmCmds: Array<{ cmd: string; hasSignal: boolean; timeoutMs?: number }> = [];
+    let stage1Path = '';
+    let stage2Path = '';
+    let lateStage1Write: (() => void) | undefined;
+
+    b.executeShell = async (_s, cmd, timeoutMs, _sensitive, signal) => {
+      if (cmd.includes('uiautomator dump --compressed')) {
+        const m = dumpPathPattern(serial).exec(cmd);
+        assert.ok(m);
+        stage1Path = m[1];
+        lateStage1Write = () => {
+          remoteFiles.set(stage1Path, '<hierarchy><node text="stale-stage1"/></hierarchy>');
+        };
+        throw new Error('ADB command timed out after 1000ms [sensitive payload omitted]');
+      }
+      if (cmd.includes('uiautomator dump ')) {
+        const m = dumpPathPattern(serial).exec(cmd);
+        assert.ok(m);
+        stage2Path = m[1];
+        assert.notEqual(stage2Path, stage1Path, 'Stage 2 must not reuse Stage 1 temp path');
+        // Stage 1 remote process writes stale content into stage1Path WHILE Stage 2 is running.
+        lateStage1Write?.();
+        remoteFiles.set(stage2Path, '<hierarchy><node text="fresh-stage2"/></hierarchy>');
+        return remoteFiles.get(stage2Path)!;
+      }
+      if (cmd.startsWith('rm -f ')) {
+        assert.equal(cmd.includes('*'), false, 'cleanup must never use wildcards');
+        rmCmds.push({ cmd, hasSignal: Boolean(signal), timeoutMs });
+        for (const p of cmd.slice('rm -f '.length).split(' ')) {
+          remoteFiles.delete(p);
+        }
+        return '';
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    };
+
+    const xml = await b.dumpUiHierarchy(serial, { forceFresh: true });
+    assert.match(xml, /fresh-stage2/, 'Stage 2 result must not be contaminated by late Stage 1 write');
+    assert.equal(rmCmds.length, 1);
+    assert.equal(rmCmds[0].cmd, `rm -f ${stage1Path} ${stage2Path}`);
+    assert.equal(rmCmds[0].hasSignal, false);
+    assert.equal(rmCmds[0].timeoutMs, 2000);
+    assert.equal(remoteFiles.size, 0, 'both exact attempt files must be removed');
+
+    // Simulate an even later Stage 1 write after Stage 2 has completed & returned.
+    lateStage1Write?.();
+    const cached = await b.dumpUiHierarchy(serial, { forceFresh: false });
+    assert.match(cached, /fresh-stage2/, 'post-completion late Stage 1 write must not affect cache');
   }
 });
 

@@ -1,3 +1,4 @@
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -1000,16 +1001,20 @@ export class AdbBridge {
     ensureActive();
 
     const sanitizedSerial = serial.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const dumpPath = `/data/local/tmp/devgen_dump_${sanitizedSerial}.xml`;
-    let wroteDumpFile = false;
+    // Per-attempt CSPRNG suffix isolates concurrent dumps AND Stage 1 vs Stage 2 retries from late remote writes
+    // after host-side ADB abort/timeout, which does not guarantee immediate remote uiautomator termination.
+    const createDumpPath = (): string =>
+      `/data/local/tmp/devgen_dump_${sanitizedSerial}_${crypto.randomBytes(16).toString('hex')}.xml`;
+    const dumpPathsToClean: string[] = [];
     try {
       try {
-        // 1. First attempt: use --compressed for cleaner tokens and speed. Overwrite in-place without rm overhead.
+        // 1. First attempt: use --compressed for cleaner tokens and speed.
         const attempt1Timeout = boundedTimeout(3500);
-        wroteDumpFile = true;
+        const attempt1Path = createDumpPath();
+        dumpPathsToClean.push(attempt1Path);
         const res = await this.executeShell(
           serial,
-          `uiautomator dump --compressed ${dumpPath} && cat ${dumpPath}`,
+          `uiautomator dump --compressed ${attempt1Path} && cat ${attempt1Path}`,
           attempt1Timeout,
           false,
           signal
@@ -1027,17 +1032,18 @@ export class AdbBridge {
         // Fallback on transient motion
       }
 
-      // 2. Retry with standard dump only if sufficient budget remains
+      // 2. Retry with standard dump using its own unique temp path only if sufficient budget remains
       ensureActive();
       if (deadlineAt !== undefined && deadlineAt - Date.now() <= 100) {
         throw createAbortError('UI hierarchy dump deadline exceeded');
       }
       await sleepAbortable(100, signal);
       const attempt2Timeout = boundedTimeout(4000);
-      wroteDumpFile = true;
+      const attempt2Path = createDumpPath();
+      dumpPathsToClean.push(attempt2Path);
       const res = await this.executeShell(
         serial,
-        `uiautomator dump ${dumpPath} && cat ${dumpPath}`,
+        `uiautomator dump ${attempt2Path} && cat ${attempt2Path}`,
         attempt2Timeout,
         false,
         signal
@@ -1054,9 +1060,9 @@ export class AdbBridge {
       }
       return finalXml;
     } finally {
-      if (wroteDumpFile) {
-        // Always clean up temp dump file with a bounded non-aborted shell call, even after cancellation.
-        await this.executeShell(serial, `rm -f ${dumpPath}`, 2000).catch(() => '');
+      if (dumpPathsToClean.length > 0) {
+        // Clean up only this invocation's exact attempt temp path(s) in one bounded non-aborted shell call.
+        await this.executeShell(serial, `rm -f ${dumpPathsToClean.join(' ')}`, 2000).catch(() => '');
       }
     }
   }
