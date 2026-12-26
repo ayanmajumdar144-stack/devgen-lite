@@ -73,8 +73,8 @@ export interface TextInputOptions {
   /** Whether to verify delivery by taking an accessibility hierarchy snapshot (default: true). Set false for instant fast-path typing. */
   verifyDelivery?: boolean;
   /**
-   * Enables the clean-room DevGenClip stdin + nonce-guarded cleanup protocol.
-   * Remains false until a trusted clean-room DEX binary is promoted after CI and emulator verification.
+   * Explicitly disables automatic clean-room routing when false. Setting true does not activate
+   * clean-room; the internal production target selector remains authoritative.
    */
   useCleanRoomClipboard?: boolean;
   /** Optional clean-room DEX artifact candidate validated against the immutable trusted allowlist. */

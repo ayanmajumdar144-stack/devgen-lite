@@ -55,6 +55,7 @@ export type ClipboardHelperErrorCode =
   | 'SERVICE_UNAVAILABLE'
   | 'INVOKE_FAILED'
   | 'CLEAN_ROOM_DEX_UNAVAILABLE'
+  | 'CLEAN_ROOM_TARGET_INACTIVE'
   | 'DEX_INTEGRITY_FAILED'
   | 'DEX_DEPLOYMENT_FAILED'
   | 'DEX_MISSING_OR_CORRUPT'
@@ -671,8 +672,15 @@ export class ClipboardHelper {
    * Validates a clean-room DEX artifact candidate against the immutable trusted production allowlist,
    * strict size bounds, canonical Base64 encoding, DEX header magic, and legacy-digest rejection.
    */
+  static isCleanRoomTargetActive(): boolean {
+    return ACTIVE_CLIP_TARGET === 'cleanRoom';
+  }
+
   static validateCleanRoomArtifact(artifact: CleanRoomDexArtifact | undefined): void {
-    validateCleanRoomArtifactWithAllowlist(artifact, TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST);
+    validateCleanRoomArtifactWithAllowlist(
+      artifact ?? getInternalCleanRoomCandidate(),
+      TRUSTED_CLEAN_ROOM_CLIP_ALLOWLIST
+    );
   }
 
   /**
