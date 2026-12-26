@@ -223,12 +223,157 @@ function resolveDefaultAdbPath(customPath?: string): string {
   return 'adb';
 }
 
+/** Sanitized error message thrown when a target device lacks ADB `shell_v2` capability. */
+export const SHELL_V2_UNAVAILABLE_MESSAGE =
+  'ADB device does not support shell_v2; stdin transport failed closed.';
+
+/** Raw separated streams and remote exit status from a `shell,v2` stdin invocation. */
+export interface ShellExecutionResult {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number | null;
+}
+
+/** Returns true when `adb features` output contains the exact `shell_v2` capability token. */
+export function parseShellV2Feature(output: string): boolean {
+  return output.split(/[\s,]+/).some((token) => token === 'shell_v2');
+}
+
+/** Builds argv for non-PTY `adb shell -T` transport (shell v2; no `-x`, no `exec-in`). */
+export function buildShellV2StdinArgs(serial: string, command: string): string[] {
+  return ['-s', serial, 'shell', '-T', command];
+}
+
+/**
+ * Executes a subprocess with binary-safe stdin, explicit EOF, independent stdout/stderr capture,
+ * byte-limit enforcement, timeout escalation (`SIGTERM` -> `SIGKILL`), and sensitive redaction.
+ * Resolves with `{ stdout, stderr, exitCode }` even on non-zero exit so callers can parse
+ * structured helper response tokens without losing output.
+ */
+export async function executeShellV2Process(
+  executable: string,
+  args: string[],
+  stdinData: Buffer | string,
+  options: {
+    timeoutMs: number;
+    sensitive?: boolean;
+    maxBytes?: number;
+    onUnreachable?: () => void;
+  }
+): Promise<ShellExecutionResult> {
+  const timeout = options.timeoutMs;
+  const sensitive = options.sensitive ?? false;
+  const maxBytes = options.maxBytes ?? 10 * 1024 * 1024;
+  const label = sensitive ? 'sensitive payload omitted' : args.join(' ');
+  const payload = typeof stdinData === 'string' ? Buffer.from(stdinData, 'utf8') : stdinData;
+
+  return new Promise((resolve, reject) => {
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutLen = 0;
+    let stderrLen = 0;
+    let settled = false;
+    let killTimer: NodeJS.Timeout | undefined;
+
+    const proc = spawn(executable, args, {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const terminateProcess = () => {
+      try { proc.stdin.destroy(); } catch { /* ignore */ }
+      try { proc.stdout.destroy(); } catch { /* ignore */ }
+      try { proc.stderr.destroy(); } catch { /* ignore */ }
+      try { proc.kill('SIGTERM'); } catch { /* ignore */ }
+      if (!killTimer && proc.exitCode === null) {
+        killTimer = setTimeout(() => {
+          if (proc.exitCode === null) {
+            try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+          }
+        }, 1000);
+        killTimer.unref();
+      }
+    };
+
+    const finish = (err?: Error, result?: ShellExecutionResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(result!);
+    };
+
+    const timer = setTimeout(() => {
+      terminateProcess();
+      finish(new Error(`ADB command timed out after ${timeout}ms [${label}]`));
+    }, timeout);
+
+    proc.stdout.on('data', (chunk: Buffer) => {
+      stdoutLen += chunk.length;
+      if (stdoutLen <= maxBytes) {
+        stdoutChunks.push(chunk);
+      } else {
+        terminateProcess();
+        finish(new Error(`ADB command failed [${label}]`));
+      }
+    });
+
+    proc.stderr.on('data', (chunk: Buffer) => {
+      stderrLen += chunk.length;
+      if (stderrLen <= maxBytes) {
+        stderrChunks.push(chunk);
+      } else {
+        terminateProcess();
+        finish(new Error(`ADB command failed [${label}]`));
+      }
+    });
+
+    proc.on('error', (err: NodeJS.ErrnoException) => {
+      if (killTimer) clearTimeout(killTimer);
+      if (sensitive) {
+        const code = typeof err.code === 'string' && /^E[A-Z]+$/.test(err.code) ? ` (code ${err.code})` : '';
+        finish(new Error(`ADB command failed [sensitive payload omitted]${code}`));
+      } else {
+        finish(new Error(`ADB command failed [${args.join(' ')}]: ${err.message}`));
+      }
+    });
+
+    proc.stdin.on('error', () => {
+      // EPIPE can fire when the remote side closes early; wait for close handler to report exit status.
+    });
+
+    proc.on('close', (code: number | null) => {
+      if (killTimer) clearTimeout(killTimer);
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (code !== 0) {
+        const rawError = stderr || stdout || '';
+        if (/no devices\/emulators found|device '[^']+' not found|device offline|device unauthorized/i.test(rawError)) {
+          options.onUnreachable?.();
+        }
+      }
+      finish(undefined, {
+        stdout: stripDaemonBanner(stdout),
+        stderr: stripDaemonBanner(stderr),
+        exitCode: code,
+      });
+    });
+
+    try {
+      proc.stdin.end(payload);
+    } catch {
+      // Ignore synchronous write errors; wait for close handler to report exit status.
+    }
+  });
+}
+
 export class AdbBridge {
   private adbPath: string;
   private defaultTimeoutMs: number;
   private deviceMetadataCache: Map<string, { androidVersion?: string }> = new Map();
   private refreshRateCache: Map<string, { rate: number; isFallback: boolean; timestamp: number }> = new Map();
   private resolutionCache: Map<string, { resolution: DeviceResolution; timestamp: number }> = new Map();
+  private shellV2Cache: Map<string, boolean> = new Map();
   private cachedActiveSerial?: string;
   private cachedHierarchy: Map<string, { xml: string; timestamp: number }> = new Map();
 
@@ -259,14 +404,7 @@ export class AdbBridge {
       // round trip on an endpoint that is already gone. The failure itself is reported exactly as ADB worded
       // it: which endpoint is missing and why the command did not run is the caller's to reason about.
       if (/no devices\/emulators found|device '[^']+' not found|device offline|device unauthorized/i.test(rawError)) {
-        this.cachedActiveSerial = undefined;
-        this.cachedHierarchy.clear();
-        this.resolutionCache.clear();
-        this.deviceMetadataCache.clear();
-        this.refreshRateCache.clear();
-        ClipboardHelper.clearDeploymentCache();
-        PinchHelper.clearDeploymentCache();
-        InspectHelper.clearDeploymentCache();
+        this.clearDeviceCaches();
       }
       if (sensitive) {
         const code = typeof err.code === 'number' || (typeof err.code === 'string' && /^E[A-Z]+$/.test(err.code))
@@ -286,9 +424,63 @@ export class AdbBridge {
     return this.exec(['-s', serial, 'shell', command], timeoutMs, sensitive);
   }
 
+  private clearDeviceCaches(): void {
+    this.cachedActiveSerial = undefined;
+    this.cachedHierarchy.clear();
+    this.resolutionCache.clear();
+    this.deviceMetadataCache.clear();
+    this.refreshRateCache.clear();
+    this.shellV2Cache.clear();
+    ClipboardHelper.clearDeploymentCache();
+    PinchHelper.clearDeploymentCache();
+    InspectHelper.clearDeploymentCache();
+  }
+
   /**
-   * Execute an ADB `exec-in` command with binary-safe stdin piping, explicit EOF, and watchdog timeout.
-   * When `sensitive` is true, command arguments, stdin, and raw stdout/stderr are omitted from errors.
+   * Checks and caches whether the target device daemon advertises `shell_v2`.
+   * Probe transport errors are not cached as permanent incapability.
+   */
+  async supportsShellV2(serial: string): Promise<boolean> {
+    if (!serial) throw new Error('Target device serial is required to check ADB shell_v2 capability.');
+    const cached = this.shellV2Cache.get(serial);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const featuresOut = await this.exec(['-s', serial, 'features'], 5000, true);
+    const supported = parseShellV2Feature(featuresOut);
+    this.shellV2Cache.set(serial, supported);
+    return supported;
+  }
+
+  /**
+   * Execute an ADB `shell -T` (shell v2) command with binary-safe stdin, explicit EOF,
+   * independent stdout/stderr capture, and actual remote exit status preserved on non-zero exit.
+   * Fails closed when `shell_v2` is unavailable — never falls back to `exec-in` or PTY `shell`.
+   */
+  async executeShellWithStdinResult(
+    serial: string,
+    command: string,
+    stdinData: Buffer | string,
+    timeoutMs?: number,
+    sensitive = false
+  ): Promise<ShellExecutionResult> {
+    if (!serial) throw new Error('Target device serial is required to execute ADB shell -T command.');
+    const hasShellV2 = await this.supportsShellV2(serial);
+    if (!hasShellV2) {
+      throw new Error(SHELL_V2_UNAVAILABLE_MESSAGE);
+    }
+    const timeout = timeoutMs || this.defaultTimeoutMs;
+    const args = buildShellV2StdinArgs(serial, command);
+    return executeShellV2Process(this.adbPath, args, stdinData, {
+      timeoutMs: timeout,
+      sensitive,
+      onUnreachable: () => this.clearDeviceCaches(),
+    });
+  }
+
+  /**
+   * Execute an ADB `shell -T` (shell v2) command with binary-safe stdin piping, explicit EOF,
+   * and watchdog timeout. Rejects on non-zero remote exit code while preserving redaction.
    */
   async executeShellWithStdin(
     serial: string,
@@ -297,113 +489,18 @@ export class AdbBridge {
     timeoutMs?: number,
     sensitive = false
   ): Promise<string> {
-    if (!serial) throw new Error('Target device serial is required to execute ADB exec-in command.');
-    const timeout = timeoutMs || this.defaultTimeoutMs;
-    const args = ['-s', serial, 'exec-in', command];
-    const payload = typeof stdinData === 'string' ? Buffer.from(stdinData, 'utf8') : stdinData;
-
-    return new Promise((resolve, reject) => {
-      const stdoutChunks: Buffer[] = [];
-      const stderrChunks: Buffer[] = [];
-      let stdoutLen = 0;
-      let stderrLen = 0;
-      let settled = false;
-      let killTimer: NodeJS.Timeout | undefined;
-      const MAX_BYTES = 10 * 1024 * 1024;
-
-      const proc = spawn(this.adbPath, args, {
-        windowsHide: true,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-
-      const terminateProcess = () => {
-        try { proc.stdin.destroy(); } catch { /* ignore */ }
-        try { proc.stdout.destroy(); } catch { /* ignore */ }
-        try { proc.stderr.destroy(); } catch { /* ignore */ }
-        try { proc.kill('SIGTERM'); } catch { /* ignore */ }
-        if (!killTimer && proc.exitCode === null) {
-          killTimer = setTimeout(() => {
-            if (proc.exitCode === null) {
-              try { proc.kill('SIGKILL'); } catch { /* ignore */ }
-            }
-          }, 1000);
-          killTimer.unref();
-        }
-      };
-
-      const finish = (err?: Error, output?: string) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (err) reject(err);
-        else resolve(output ?? '');
-      };
-
-      const timer = setTimeout(() => {
-        terminateProcess();
-        finish(
-          new Error(`ADB command timed out after ${timeout}ms [${sensitive ? 'sensitive payload omitted' : args.join(' ')}]`)
-        );
-      }, timeout);
-
-      proc.stdout.on('data', (chunk: Buffer) => {
-        stdoutLen += chunk.length;
-        if (stdoutLen <= MAX_BYTES) stdoutChunks.push(chunk);
-        else {
-          terminateProcess();
-          finish(new Error(`ADB command failed [${sensitive ? 'sensitive payload omitted' : args.join(' ')}]`));
-        }
-      });
-
-      proc.stderr.on('data', (chunk: Buffer) => {
-        stderrLen += chunk.length;
-        if (stderrLen <= MAX_BYTES) stderrChunks.push(chunk);
-      });
-
-      proc.on('error', (err: NodeJS.ErrnoException) => {
-        if (killTimer) clearTimeout(killTimer);
-        if (sensitive) {
-          const code = typeof err.code === 'string' && /^E[A-Z]+$/.test(err.code) ? ` (code ${err.code})` : '';
-          finish(new Error(`ADB command failed [sensitive payload omitted]${code}`));
-        } else {
-          finish(new Error(`ADB command failed [${args.join(' ')}]: ${err.message}`));
-        }
-      });
-
-      proc.stdin.on('error', () => {
-        // EPIPE can fire when the remote side closes early; wait for close handler to report exit status.
-      });
-
-      proc.on('close', (code: number | null) => {
-        if (killTimer) clearTimeout(killTimer);
-        const stdout = Buffer.concat(stdoutChunks).toString('utf8');
-        const stderr = Buffer.concat(stderrChunks).toString('utf8');
-        if (code === 0) {
-          finish(undefined, stripDaemonBanner(stdout));
-          return;
-        }
-        const rawError = stderr || stdout || '';
-        if (/no devices\/emulators found|device '[^']+' not found|device offline|device unauthorized/i.test(rawError)) {
-          this.cachedActiveSerial = undefined;
-          this.cachedHierarchy.clear();
-          this.resolutionCache.clear();
-          this.deviceMetadataCache.clear();
-          this.refreshRateCache.clear();
-          ClipboardHelper.clearDeploymentCache();
-          PinchHelper.clearDeploymentCache();
-          InspectHelper.clearDeploymentCache();
-        }
-        if (sensitive) {
-          const codeSuffix = typeof code === 'number' ? ` (code ${code})` : '';
-          finish(new Error(`ADB command failed [sensitive payload omitted]${codeSuffix}`));
-        } else {
-          const detail = rawError ? `: ${stripDaemonBanner(rawError)}` : '';
-          finish(new Error(`ADB command failed [${args.join(' ')}]${detail}`));
-        }
-      });
-
-      proc.stdin.end(payload);
-    });
+    const result = await this.executeShellWithStdinResult(serial, command, stdinData, timeoutMs, sensitive);
+    if (result.exitCode === 0) {
+      return result.stdout;
+    }
+    if (sensitive) {
+      const codeSuffix = typeof result.exitCode === 'number' ? ` (code ${result.exitCode})` : '';
+      throw new Error(`ADB command failed [sensitive payload omitted]${codeSuffix}`);
+    }
+    const rawError = result.stderr || result.stdout || '';
+    const detail = rawError ? `: ${rawError}` : '';
+    const args = buildShellV2StdinArgs(serial, command);
+    throw new Error(`ADB command failed [${args.join(' ')}]${detail}`);
   }
 
   /**
@@ -503,6 +600,7 @@ export class AdbBridge {
         this.deviceMetadataCache.delete(cachedSerial);
         this.refreshRateCache.delete(cachedSerial);
         this.resolutionCache.delete(cachedSerial);
+        this.shellV2Cache.delete(cachedSerial);
         ClipboardHelper.clearDeploymentCache(cachedSerial);
         PinchHelper.clearDeploymentCache(cachedSerial);
         InspectHelper.clearDeploymentCache(cachedSerial);

@@ -6,7 +6,7 @@
  */
 
 import crypto from 'node:crypto';
-import { AdbBridge } from '../device/adb-bridge.js';
+import { AdbBridge, SHELL_V2_UNAVAILABLE_MESSAGE, type ShellExecutionResult } from '../device/adb-bridge.js';
 import { DexDeployer, DexDeploymentError } from './dex-deployer.js';
 
 /** Strict UTF-8 byte cap for clipboard payloads dispatched to DevGenClip. */
@@ -270,11 +270,49 @@ async function setClipboardWithStdinWithAllowlist(
 
   const cmd = `CLASSPATH=${validated.remotePath} app_process /data/local/tmp devgen.DevGenClip set ${nonce}`;
   try {
-    const out = await bridge.executeShellWithStdin(serial, cmd, b64Payload, undefined, true);
-    return validateSetOutput(out, serial, targetDeployer);
+    const result = await bridge.executeShellWithStdinResult(serial, cmd, b64Payload, undefined, true);
+    return validateSetResult(result, serial, targetDeployer);
   } catch (err) {
     throw toSanitizedExecutionError(err, serial, targetDeployer);
   }
+}
+
+function validateSetResult(
+  result: ShellExecutionResult,
+  serial: string,
+  targetDeployer: DexDeployer
+): boolean {
+  if (
+    DexDeployer.isMissingOrCorruptDexError(result.stdout) ||
+    DexDeployer.isMissingOrCorruptDexError(result.stderr)
+  ) {
+    targetDeployer.clearDeploymentCache(serial);
+    throw new ClipboardHelperError(
+      'DEX_MISSING_OR_CORRUPT',
+      'Clipboard helper DEX was missing or unreadable on device; deployment cache cleared.'
+    );
+  }
+  const structuredError = ClipboardHelper.parseStructuredError(result.stdout);
+  if (structuredError) {
+    throw structuredError;
+  }
+  if (
+    DexDeployer.hasHelperErrorMarker(result.stdout) ||
+    DexDeployer.hasHelperErrorMarker(result.stderr)
+  ) {
+    throw new ClipboardHelperError(
+      'HELPER_REPORTED_ERROR',
+      'Clipboard helper reported an error during execution.'
+    );
+  }
+  if (result.exitCode !== 0) {
+    const codeSuffix = typeof result.exitCode === 'number' ? ` (code ${result.exitCode})` : '';
+    throw new ClipboardHelperError(
+      'HELPER_EXECUTION_FAILED',
+      `ADB command failed [sensitive payload omitted]${codeSuffix}`
+    );
+  }
+  return DexDeployer.hasExactOutputLine(result.stdout, 'DEVGEN_CLIP_OK');
 }
 
 function validateSetOutput(
@@ -315,7 +353,9 @@ function toSanitizedExecutionError(
     targetDeployer.clearDeploymentCache(serial);
   }
   const safeMessage =
-    SANITIZED_ADB_TIMEOUT_REGEX.test(msg) || SANITIZED_ADB_FAILURE_REGEX.test(msg)
+    SANITIZED_ADB_TIMEOUT_REGEX.test(msg) ||
+    SANITIZED_ADB_FAILURE_REGEX.test(msg) ||
+    msg === SHELL_V2_UNAVAILABLE_MESSAGE
       ? msg
       : 'Clipboard helper execution failed.';
   return new ClipboardHelperError('HELPER_EXECUTION_FAILED', safeMessage);
@@ -443,10 +483,10 @@ export class ClipboardHelper {
   }
 
   /**
-   * Clean-room stdin transport path (`set <nonce>` via `adb exec-in`).
+   * Clean-room stdin transport path (`set <nonce>` via `adb shell -T` / shell v2).
    * Requires a clean-room DEX artifact matching the immutable trusted production allowlist and
    * deploys only to its SHA-256-derived remote path with mandatory remote SHA-256 verification.
-   * Fails closed without touching the legacy DEX path when unprovisioned or invalid.
+   * Fails closed without touching the legacy DEX path when unprovisioned, invalid, or lacking shell_v2.
    */
   static async setClipboardWithStdin(
     bridge: AdbBridge,
